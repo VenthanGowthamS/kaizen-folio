@@ -601,11 +601,12 @@ test('login limits apply per account, not just per IP', async () => {
 });
 
 test('"your own storage": parents only; the small portfolio has records and a readable page but no photos; CSP allows Google and nothing else', async () => {
-  assert.equal((await call('GET', '/api/vault-config')).status, 401);
+  assert.equal((await call('GET', '/api/export/light')).status, 401);
   assert.equal((await call('GET', '/api/export/light', { cookie: familyCookie })).status, 403, 'parents only');
-  assert.equal((await call('GET', '/api/vault-config', { cookie: familyCookie })).status, 403, 'parents only');
-  const cfg = await call('GET', '/api/vault-config', { cookie: parentCookie });
+  // The Google client id is public by design (it is in every sign-in page), and a new device needs it before anyone can sign in.
+  const cfg = await call('GET', '/api/vault-config');
   assert.equal(cfg.status, 200);
+  assert.deepEqual(Object.keys(cfg.json), ['googleClientId'], 'nothing else is exposed');
   assert.equal(typeof cfg.json.googleClientId, 'string');
   const light = await call('GET', '/api/export/light', { cookie: parentCookie });
   assert.equal(light.status, 200);

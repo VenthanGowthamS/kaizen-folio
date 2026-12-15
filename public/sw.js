@@ -4,7 +4,7 @@
 // with SQLite in WebAssembly), so the family's data stays in this browser and never reaches our server.
 importScripts('/engine.js');
 
-const CACHE = 'kaizen-shell-v10';
+const CACHE = 'kaizen-shell-v11';
 const SHELL = ['/', '/style.css', '/theme.js', '/catalog.js', '/worldmap.js', '/vault.js', '/app.js', '/engine.js', '/icon.svg', '/manifest.webmanifest'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {
@@ -47,7 +47,8 @@ self.addEventListener('fetch', (e) => {
   }
   if (PRIVATE_PATHS.test(url.pathname)) {
     e.respondWith((async () => {
-      if ((await getMode()) !== 'local') return fetch(e.request);
+      // The Google client id is public and the same in both modes, so it always comes from the network.
+      if (url.pathname === '/api/vault-config' || (await getMode()) !== 'local') return fetch(e.request);
       try { return await (await engine()).handle(e.request); } catch (err) { return json(500, { error: 'Private mode could not start: ' + err.message }); }
     })());
     return; // private: never cached

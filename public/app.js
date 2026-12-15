@@ -72,6 +72,7 @@ async function api(method, url, body) {
   try { data = await res.json(); } catch { /* empty */ }
   if (res.status === 401 && state.user) { state.user = null; boot(); throw new Error('Please sign in again'); }
   if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+  if (method !== 'GET' && state.mode === 'local') AutoSave.touch(); // private mode: keep the backup fresh
   return data;
 }
 
@@ -343,6 +344,8 @@ function renderAuth(needsSetup) {
       h('p', { class: 'tag' }, tag),
       invitedOnly ? invitedNote : form,
       swap,
+      setup && state.mode === 'local' && h('p', { class: 'swap small' }, 'Used Kaizen Folio before? ',
+        h('button', { type: 'button', class: 'link', onclick: () => restoreFromDrive() }, '☁️ Restore from my Google Drive')),
       !kid && h('p', { class: 'swap small' }, state.mode === 'local'
         ? ['🔒 Private mode: your data stays in this browser. ', h('button', { type: 'button', class: 'link', onclick: () => switchMode('hosted') }, 'Use the hosted version')]
         : h('button', { type: 'button', class: 'link', onclick: () => switchMode('local') }, '🔒 Keep my data only on this device'))),
@@ -1377,23 +1380,86 @@ function ladderForm(c, step, all) {
 }
 
 /* ---------- your own storage (Google Drive) ---------- */
-let vaultAuth = null;
-let vaultAuthFor = null;
-async function vaultSection() {
+let vaultKit = null;
+// One shared Drive connection for the whole page: the Google token lives in memory only.
+async function getVaultKit() {
   const V = window.Vault;
-  if (!V) return [];
-  const store = V.makeStore(localStorage);
-  let cfg = { googleClientId: '' };
-  try { cfg = await api('GET', '/api/vault-config'); } catch { /* shown as "not set up" */ }
-  if (!vaultAuth || vaultAuthFor !== cfg.googleClientId) { vaultAuth = V.makeAuth({ clientId: cfg.googleClientId }); vaultAuthFor = cfg.googleClientId; }
-  const drive = V.makeDrive({ getToken: () => vaultAuth.getToken() });
+  if (!V) return null;
+  let clientId = '';
+  try {
+    clientId = (await api('GET', '/api/vault-config')).googleClientId || '';
+    try { localStorage.setItem('kaizen.gclient', clientId); } catch { /* fine */ }
+  } catch { try { clientId = localStorage.getItem('kaizen.gclient') || ''; } catch { /* offline and never seen */ } }
+  if (!vaultKit || vaultKit.clientId !== clientId) {
+    const auth = V.makeAuth({ clientId });
+    vaultKit = { V, clientId, auth, store: V.makeStore(localStorage),
+      drive: V.makeDrive({ getToken: () => auth.getToken() }),                       // may open the Google window (after a tap)
+      silentDrive: V.makeDrive({ getToken: () => auth.getToken({ interactive: false }) }) }; // never opens anything
+  }
+  return vaultKit;
+}
+
+// Private mode keeps the only copy in this browser, so changes are backed up to the default storage a little after you stop.
+const AutoSave = {
+  timer: null, busy: false, again: false,
+  touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.run(false), 20000); },
+  chip(kind) {
+    let el = document.getElementById('save-chip');
+    if (!kind) { el?.remove(); return; }
+    if (!el) { el = h('button', { id: 'save-chip', class: 'save-chip', type: 'button', onclick: () => AutoSave.run(true) }); document.body.append(el); }
+    el.disabled = kind === 'saving';
+    el.textContent = { saving: '☁️ Saving to your Drive…', needs: '☁️ Tap to save to your Drive', failed: '⚠️ Save failed — tap to retry' }[kind];
+  },
+  async run(tapped) {
+    if (this.busy) { this.again = true; return; }
+    const kit = await getVaultKit();
+    const item = kit && kit.auth.configured() && kit.store.active();
+    if (!item) return;
+    this.busy = true;
+    this.chip('saving');
+    try {
+      const r = await kit.V.backupPrivate({ drive: tapped ? kit.drive : kit.silentDrive, store: kit.store, item: kit.store.list().find((x) => x.id === item.id) || item });
+      this.chip(null);
+      if (tapped) toast(`Saved to “${item.label}” (${r.summary})`);
+    } catch (ex) {
+      this.chip(ex.code === 'auth' || ex.code === 'config' ? 'needs' : 'failed');
+      if (tapped) toast(ex.message || 'Could not save');
+    } finally { this.busy = false; if (this.again) { this.again = false; this.touch(); } }
+  },
+};
+
+// New phone or laptop: sign in to Google, find the Kaizen Folio folder, bring the family back.
+async function restoreFromDrive(folderId) {
+  const kit = await getVaultKit();
+  if (!kit || !kit.auth.configured()) { toast('Google Drive is not switched on for this app yet.'); return; }
+  if (!(await confirmBox('Bring your backup from Google Drive into this browser? Anything already saved in private mode here is replaced.', 'Restore'))) return;
+  try {
+    toast('Signing in to Google…');
+    await kit.auth.getToken();
+    const folder = folderId || await kit.drive.ensureFolder();
+    toast('Restoring your family — keep this page open…');
+    const r = await kit.V.restorePrivate({ drive: kit.drive, folderId: folder, onProgress: () => {} });
+    if (!kit.store.list().some((x) => x.folderId === folder)) kit.store.add({ kind: 'gdrive', label: 'Our family Drive', folderId: folder });
+    toast(`Restored (${r.photos} photos and files). Sign in with your usual email and password.`);
+    state.user = null; state.children = [];
+    await boot();
+  } catch (ex) { toast(ex.message || 'Could not restore'); }
+}
+
+async function vaultSection() {
+  const kit = await getVaultKit();
+  if (!kit) return [];
+  const { V, store, drive } = kit;
+  const vaultAuth = kit.auth;
+  const local = state.mode === 'local';
   const items = store.list();
   const active = store.active();
 
   const save = async (item, withMedia) => {
     toast(withMedia ? 'Saving to your Drive — keep this page open…' : 'Saving to your Drive…');
     try {
-      const r = await V.saveToDrive({ drive, store, item: store.list().find((x) => x.id === item.id) || item, withMedia });
+      const cur = store.list().find((x) => x.id === item.id) || item;
+      const r = local ? await V.backupPrivate({ drive, store, item: cur }) : await V.saveToDrive({ drive, store, item: cur, withMedia });
       toast(`Saved to “${item.label}” (${r.summary})`);
       refresh();
     } catch (ex) { toast(ex.message || 'Could not save'); }
@@ -1407,8 +1473,9 @@ async function vaultSection() {
       await vaultAuth.getToken();
       const folderId = await drive.ensureFolder();
       const item = store.add({ kind: 'gdrive', label: values.label, folderId });
-      await V.saveToDrive({ drive, store, item, withMedia: false });
-      toast('Connected. A copy of your portfolio is now in your Drive.');
+      if (local) await V.backupPrivate({ drive, store, item });
+      else await V.saveToDrive({ drive, store, item, withMedia: false });
+      toast(local ? 'Connected. Your family is backed up, and changes are saved automatically.' : 'Connected. A copy of your portfolio is now in your Drive.');
       refresh();
     },
   });
@@ -1419,8 +1486,11 @@ async function vaultSection() {
         h('div', { class: 'title' }, `☁️ ${it.label}`, active && active.id === it.id && ' · default'),
         h('div', { class: 'small muted' }, it.lastSavedAt ? `Last saved ${new Date(it.lastSavedAt).toLocaleString()} (${it.lastSummary})` : 'Not saved yet'))),
     h('div', { class: 'row' },
-      h('button', { class: 'btn small', onclick: () => save(it, false) }, 'Save portfolio'),
-      h('button', { class: 'btn small', onclick: () => save(it, true) }, 'Save with photos'),
+      local
+        ? [h('button', { class: 'btn small', onclick: () => save(it, true) }, 'Back up now'),
+          h('button', { class: 'btn small ghost', onclick: () => restoreFromDrive(it.folderId) }, 'Restore from here')]
+        : [h('button', { class: 'btn small', onclick: () => save(it, false) }, 'Save portfolio'),
+          h('button', { class: 'btn small', onclick: () => save(it, true) }, 'Save with photos')],
       !(active && active.id === it.id) && h('button', { class: 'btn small ghost', onclick: () => { store.setActive(it.id); refresh(); } }, 'Make default'),
       h('button', { class: 'btn small danger', onclick: async () => {
         if (!(await confirmBox(`Forget “${it.label}” on this device? Your files stay in Google Drive.`, 'Forget'))) return;
@@ -1430,7 +1500,9 @@ async function vaultSection() {
   return [
     h('div', { class: 'section-head' }, h('h2', null, 'Your own storage'),
       vaultAuth.configured() && h('button', { class: 'btn small', onclick: connect }, '＋ Connect Google Drive')),
-    h('p', { class: 'muted small' }, 'Keep a copy of your portfolio in a place you own. We never see your Google password, and the sign-in stays in this browser. You can connect more than one and pick a default.'),
+    h('p', { class: 'muted small' }, local
+      ? 'Your data lives only in this browser, so connect a place you own. Changes are backed up to the default storage a little after you stop (you may be asked to tap once after reopening the app). We never see your Google password.'
+      : 'Keep a copy of your portfolio in a place you own. We never see your Google password, and the sign-in stays in this browser. You can connect more than one and pick a default.'),
     !vaultAuth.configured() && h('div', { class: 'card small muted' }, 'Google Drive is not switched on yet. The app owner needs to add a Google client ID (GOOGLE_CLIENT_ID) on the server.'),
     rows.length ? h('div', { class: 'list' }, rows) : (vaultAuth.configured() && h('div', { class: 'card small muted' }, 'Nothing connected yet.')),
   ];

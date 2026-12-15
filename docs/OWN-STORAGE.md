@@ -7,7 +7,7 @@ Goal: families keep their portfolio in a place **they** own, so we do not host o
 | Step | What | Status |
 |------|------|--------|
 | 1 | Connect a Google Drive, keep several storages, pick a default, save a small readable copy (and optionally the full ZIP with photos) into the family's own Drive | **This change** |
-| 2 | Local-first: the working copy lives in the user's browser and syncs to their storage, so our server holds nothing | Not started (the big one) |
+| 2 | Local-first: the working copy lives in the user's browser and syncs to their storage, so our server holds nothing | **Done.** Private mode runs the whole app in the browser (`engine/` bundled into `public/engine.js`, SQLite via sql.js, photos in IndexedDB). Changes auto-back-up to the default Drive about 20 s after you stop; a new device restores from Drive. |
 | 3 | More places: S3-compatible buckets (R2, Backblaze, AWS), Azure Blob, and a local folder or external drive (desktop Chrome/Edge only; iPhone and iPad browsers cannot pick a folder) | Not started |
 
 ## How step 1 works
@@ -35,3 +35,13 @@ Until `GOOGLE_CLIENT_ID` is set, Settings shows "Google Drive is not switched on
 - "Save with photos" builds the ZIP in the browser's memory. Very large libraries (many videos) may not fit on a phone; the small copy always works.
 - Saving is manual. Automatic saving after each change comes with step 2.
 - Restoring from Drive is not built yet; the ZIP and JSON are plain files the family can open or re-import later.
+
+## Private mode (step 2)
+
+- Switch it on from the sign-in screen or Settings. The hosted server then sees nothing: the service worker answers `/api`, `/media` and `/buddy-pic` from the in-browser engine.
+- Rebuild the engine after changing server code: `npm run build:engine` (commit `public/engine.js` and `public/sql-wasm.wasm`; the host does not build).
+- **Backup** (`Vault.backupPrivate`): the small readable portfolio, plus `kaizen-private.db` (the whole database) and `media-<name>` for every photo or file. Photos are only uploaded when new. The database holds password hashes, so keep the folder private.
+- **Restore** (`Vault.restorePrivate`): checks the database file first, then clears this browser and loads the copy. Offered on the first-time screen and per storage in Settings.
+- The Google sign-in is memory-only. After reopening the app a silent save may need one tap on the "Tap to save to your Drive" chip.
+- Not in private mode yet: sample moments, and other family accounts on other devices (one device owns the data; relatives can use the saved `portfolio.html`).
+- Deleted photos stay in Drive until you remove them there.

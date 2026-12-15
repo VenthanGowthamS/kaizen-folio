@@ -706,7 +706,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
   });
 
   // ---- "Your own storage": settings for saving a copy to the family's own Google Drive (the browser does the uploading)
-  app.get('/api/vault-config', requireParent, (req, res) => res.json({ googleClientId: process.env.GOOGLE_CLIENT_ID || '' }));
+  app.get('/api/vault-config', (req, res) => res.json({ googleClientId: process.env.GOOGLE_CLIENT_ID || '' }));
   app.get('/api/export/light', requireParent, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ files: lightBundle(db, catalog) });

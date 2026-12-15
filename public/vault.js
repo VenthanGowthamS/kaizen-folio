@@ -111,8 +111,16 @@
       return res;
     }
     const find = async (query) => {
-      const res = await call(`${DRIVE}/files?` + new URLSearchParams({ q: query, fields: 'files(id,name,modifiedTime,size)', pageSize: '20', spaces: 'drive' }));
-      return (await res.json()).files || [];
+      const out = [];
+      let pageToken = '';
+      do {
+        const params = { q: query, fields: 'nextPageToken,files(id,name,modifiedTime,size)', pageSize: '200', spaces: 'drive' };
+        if (pageToken) params.pageToken = pageToken;
+        const body = await (await call(`${DRIVE}/files?` + new URLSearchParams(params))).json();
+        out.push(...(body.files || []));
+        pageToken = body.nextPageToken || '';
+      } while (pageToken && out.length < 5000);
+      return out;
     };
 
     async function ensureFolder(name = FOLDER_NAME) {
@@ -202,7 +210,63 @@
     return { folderId, saved, summary };
   }
 
-  const api = { KEY, SCOPE, FOLDER_NAME, VaultError, makeStore, makeAuth, makeDrive, saveToDrive, loadGoogleScript };
+  /* ---------- private mode: back up and restore the whole working copy ---------- */
+  // In private mode the browser holds the only copy, so the backup is the database itself plus every photo and file.
+  // Photos are only sent when they are new (same name and size is skipped), so later backups are small and quick.
+  const PRIVATE_DB = 'kaizen-private.db';
+  const MEDIA = 'media-';
+
+  async function backupPrivate({ drive, store, item, fetchImpl = (...a) => root.fetch(...a), onProgress = () => {} }) {
+    // First the small readable portfolio (also keeps the folder id right), then the real working copy.
+    const light = await saveToDrive({ drive, store, item, fetchImpl, withMedia: false, onProgress });
+    const folderId = light.folderId;
+    onProgress('Saving your family database…');
+    const snap = await fetchImpl('/__engine/snapshot', { cache: 'no-store' });
+    if (!snap.ok) throw new VaultError('Could not read your data from this browser.', 'app');
+    await drive.upsert(folderId, PRIVATE_DB, new Blob([await snap.arrayBuffer()], { type: 'application/octet-stream' }));
+    const { files } = await (await fetchImpl('/__engine/files')).json();
+    const have = new Map((await drive.list(folderId)).map((f) => [f.name, Number(f.size)]));
+    let sent = 0;
+    for (const f of files) {
+      if (have.get(MEDIA + f.name) === f.size) continue;
+      onProgress(`Saving ${f.name}…`);
+      const r = await fetchImpl(`/__engine/file/${encodeURIComponent(f.name)}`);
+      if (!r.ok) continue;
+      const b = await r.blob();
+      await drive.upsert(folderId, MEDIA + f.name, new Blob([b], { type: f.type || b.type || 'application/octet-stream' }));
+      sent += 1;
+    }
+    const summary = `everything (${files.length} photos and files, ${sent} new)`;
+    store.update(item.id, { lastSavedAt: new Date().toISOString(), lastSummary: summary });
+    return { folderId, sent, total: files.length, summary };
+  }
+
+  // Replaces what this browser holds with the copy in the folder. The database is fetched and checked BEFORE anything
+  // is wiped, so a bad folder can never leave this browser empty.
+  async function restorePrivate({ drive, folderId, fetchImpl = (...a) => root.fetch(...a), onProgress = () => {} }) {
+    const listed = await drive.list(folderId);
+    const db = listed.find((f) => f.name === PRIVATE_DB);
+    if (!db) throw new VaultError('This folder has no private backup yet. Back up from the device that has your data first.', 'nobackup');
+    onProgress('Reading your backup…');
+    const dbBlob = await drive.download(db.id);
+    const head = new Uint8Array(await dbBlob.slice(0, 15).arrayBuffer());
+    if (new TextDecoder().decode(head) !== 'SQLite format 3') throw new VaultError('The backup file is damaged, so nothing was changed.', 'corrupt');
+    const bad = (m) => new VaultError(m, 'app');
+    if (!(await fetchImpl('/__engine/reset', { method: 'POST' })).ok) throw bad('Could not clear this browser to restore.');
+    if (!(await fetchImpl('/__engine/snapshot', { method: 'PUT', body: dbBlob })).ok) throw bad('Could not load the backup into this browser.');
+    let photos = 0;
+    for (const f of listed.filter((x) => x.name.startsWith(MEDIA))) {
+      const name = f.name.slice(MEDIA.length);
+      onProgress(`Restoring ${name}…`);
+      const b = await drive.download(f.id);
+      const r = await fetchImpl(`/__engine/file/${encodeURIComponent(name)}`, { method: 'PUT', headers: { 'Content-Type': b.type || 'application/octet-stream' }, body: b });
+      if (!r.ok) throw bad(`Could not restore ${name}. Try again.`);
+      photos += 1;
+    }
+    return { photos };
+  }
+
+  const api = { PRIVATE_DB, MEDIA, backupPrivate, restorePrivate, KEY, SCOPE, FOLDER_NAME, VaultError, makeStore, makeAuth, makeDrive, saveToDrive, loadGoogleScript };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Vault = api;
 }(typeof self !== 'undefined' ? self : globalThis));

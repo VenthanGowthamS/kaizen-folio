@@ -23,7 +23,7 @@ function fakeDrive({ failFirstUpload404 = false } = {}) {
       const name = nm ? nm[1].replace(/\\'/g, "'") : null;
       const parent = /'([^']+)' in parents/.exec(qs);
       const folder = qs.includes('vnd.google-apps.folder');
-      return json({ files: files.filter((f) => (name === null || f.name === name) && (!parent || (f.parents || []).includes(parent[1])) && (folder ? f.mime === 'folder' : f.mime !== 'folder')).map(({ id, name: nm }) => ({ id, name: nm })) });
+      return json({ files: files.filter((f) => (name === null || f.name === name) && (!parent || (f.parents || []).includes(parent[1])) && (folder ? f.mime === 'folder' : f.mime !== 'folder')).map(({ id, name: nm, body }) => ({ id, name: nm, size: String(body ? body.length : 0) })) });
     }
     if (u.pathname === '/drive/v3/files' && method === 'POST') {
       const b = JSON.parse(opts.body);
@@ -40,6 +40,10 @@ function fakeDrive({ failFirstUpload404 = false } = {}) {
       const id = u.pathname.split('/').pop();
       files.find((f) => f.id === id).body = body;
       return json({ id });
+    }
+    if (u.pathname.startsWith('/drive/v3/files/') && method === 'GET' && u.searchParams.get('alt') === 'media') {
+      const f = files.find((x) => x.id === u.pathname.split('/').pop());
+      return f ? new Response(Buffer.from(f.body, 'latin1')) : new Response('{}', { status: 404 });
     }
     return new Response('{}', { status: 500 });
   }
@@ -148,4 +152,73 @@ test('sign-in: refuses when no client id is set, keeps the token in memory, reus
   assert.equal(requests, 2);
   const denied = V.makeAuth({ clientId: 'cid', loadScript: async () => {}, google: () => ({ accounts: { oauth2: { initTokenClient: ({ callback }) => ({ requestAccessToken: () => callback({ error: 'access_denied' }) }) } } }) });
   await assert.rejects(denied.getToken(), /not allowed/);
+});
+
+// A pretend in-browser engine: a database, some photos, and the few control calls the backup uses.
+function fakeEngine({ db = Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.from('family-data')]), photos = {} } = {}) {
+  const state = { db, photos: { ...photos }, resets: 0, snapshotPuts: 0 };
+  const j = (o) => new Response(JSON.stringify(o), { headers: { 'Content-Type': 'application/json' } });
+  async function fetchImpl(url, opts = {}) {
+    const u = new URL(url, 'http://x');
+    const m = opts.method || 'GET';
+    if (u.pathname === '/api/export/light') return j({ files: { 'kaizen-folio.json': '{}', 'portfolio.html': '<p>hi</p>', 'README.txt': 'r', 'manifest.json': '{}' } });
+    if (u.pathname === '/__engine/snapshot' && m === 'GET') return new Response(state.db);
+    if (u.pathname === '/__engine/snapshot' && m === 'PUT') { state.snapshotPuts += 1; state.db = Buffer.from(await new Response(opts.body).arrayBuffer()); return j({ ok: true }); }
+    if (u.pathname === '/__engine/files') return j({ files: Object.entries(state.photos).map(([name, b]) => ({ name, size: b.length, type: 'image/png' })) });
+    if (u.pathname === '/__engine/reset') { state.resets += 1; state.db = null; state.photos = {}; return j({ ok: true }); }
+    const f = /^\/__engine\/file\/(.+)$/.exec(u.pathname);
+    if (f) {
+      const name = decodeURIComponent(f[1]);
+      if (m === 'PUT') { state.photos[name] = Buffer.from(await new Response(opts.body).arrayBuffer()); return j({ ok: true }); }
+      return state.photos[name] ? new Response(state.photos[name]) : new Response('{}', { status: 404 });
+    }
+    return new Response('{}', { status: 404 });
+  }
+  return { state, fetchImpl };
+}
+
+test('private backup saves the database and photos, then only sends new photos next time', async () => {
+  const fake = fakeDrive();
+  const d = drive(fake);
+  const store = V.makeStore(memoryStorage());
+  const item = store.add({ kind: 'gdrive', label: 'Home' });
+  const eng = fakeEngine({ photos: { 'a.png': Buffer.from([1, 2, 3]), 'b.png': Buffer.from([4, 5]) } });
+  const r1 = await V.backupPrivate({ drive: d, store, item: store.list()[0], fetchImpl: eng.fetchImpl });
+  assert.equal(r1.sent, 2);
+  const names = fake.files.filter((f) => f.mime === 'file').map((f) => f.name).sort();
+  assert.deepEqual(names, ['README.txt', 'kaizen-folio.json', 'kaizen-private.db', 'manifest.json', 'media-a.png', 'media-b.png', 'portfolio.html']);
+  eng.state.photos['c.png'] = Buffer.from([9, 9, 9, 9]);
+  const r2 = await V.backupPrivate({ drive: d, store, item: store.list()[0], fetchImpl: eng.fetchImpl });
+  assert.equal(r2.sent, 1, 'a.png and b.png are unchanged and skipped');
+  assert.equal(r2.total, 3);
+  assert.equal(fake.files.filter((f) => f.name === 'kaizen-private.db').length, 1, 'one rolling copy, no pile-up');
+  assert.match(store.list()[0].lastSummary, /everything/);
+});
+
+test('restore brings the database and photos back onto a new device', async () => {
+  const fake = fakeDrive();
+  const d = drive(fake);
+  const store = V.makeStore(memoryStorage());
+  const item = store.add({ kind: 'gdrive', label: 'Home' });
+  const src = fakeEngine({ photos: { 'a.png': Buffer.from([1, 2, 3, 255, 0]) } });
+  const { folderId } = await V.backupPrivate({ drive: d, store, item, fetchImpl: src.fetchImpl });
+  const fresh = fakeEngine({ db: Buffer.from('x'), photos: { 'old.png': Buffer.from([7]) } });
+  const r = await V.restorePrivate({ drive: d, folderId, fetchImpl: fresh.fetchImpl });
+  assert.equal(r.photos, 1);
+  assert.equal(fresh.state.resets, 1);
+  assert.deepEqual([...fresh.state.db], [...src.state.db]);
+  assert.deepEqual(Object.keys(fresh.state.photos), ['a.png'], 'the old photos are replaced, not mixed in');
+  assert.deepEqual([...fresh.state.photos['a.png']], [1, 2, 3, 255, 0], 'binary photos survive the round trip');
+});
+
+test('restore refuses a missing or damaged backup before touching anything', async () => {
+  const fake = fakeDrive();
+  const d = drive(fake);
+  const folderId = await d.ensureFolder();
+  const eng = fakeEngine({ db: Buffer.from('keep-me') });
+  await assert.rejects(V.restorePrivate({ drive: d, folderId, fetchImpl: eng.fetchImpl }), { code: 'nobackup' });
+  await d.upsert(folderId, V.PRIVATE_DB, new Blob(['this is not a database at all'], { type: 'application/octet-stream' }));
+  await assert.rejects(V.restorePrivate({ drive: d, folderId, fetchImpl: eng.fetchImpl }), { code: 'corrupt' });
+  assert.equal(eng.state.resets, 0, 'nothing was wiped');
+  assert.equal(eng.state.db.toString(), 'keep-me');
 });
