@@ -224,7 +224,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     res.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; " +
-        "style-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; " +
+        "style-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://accounts.google.com/gsi/client; " +
         // Google Drive: the browser talks to Google directly with the family's own sign-in; our server never sees that token.
         "connect-src 'self' https://www.googleapis.com https://accounts.google.com; " +
         "frame-src https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"

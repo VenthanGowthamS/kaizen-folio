@@ -21,12 +21,22 @@ async function call(method, url, { body, cookie, form } = {}) {
   try { json = JSON.parse(text); } catch { /* not json */ }
   return { status: res.status, json, text, res };
 }
+// How many uploaded files exist: the server's upload folder, or the engine's own file list.
+const uploadCount = async () => (process.env.KF_ENGINE
+  ? (await call('GET', '/__engine/files')).json.files.length
+  : fs.readdirSync(path.join(dataDir, 'uploads')).length);
 const cookieOf = (res) => (res.headers.get('set-cookie') || '').split(';')[0];
 
+// KF_ENGINE=1 runs every test below against the in-browser engine (public/engine.js) instead of the Node server.
 before(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ankur-test-'));
-  const app = createApp({ dataDir });
-  await new Promise((r) => { server = app.listen(0, r); });
+  if (process.env.KF_ENGINE) {
+    ({ server } = await require('./engine-server').startEngineServer());
+    await new Promise((r) => { server.listen(0, r); });
+  } else {
+    const app = createApp({ dataDir });
+    await new Promise((r) => { server = app.listen(0, r); });
+  }
   base = `http://127.0.0.1:${server.address().port}`;
 });
 after(() => { server.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
@@ -95,11 +105,10 @@ test('entries with media: create, list, serve privately, edit, delete', async ()
   const edit = await call('PUT', `/api/entries/${created.json.id}`, { cookie: parentCookie, body: { title: 'Peacock (final)' } });
   assert.equal(edit.json.title, 'Peacock (final)');
 
-  const upDir = path.join(dataDir, 'uploads');
-  assert.equal(fs.readdirSync(upDir).length, 1);
+  assert.equal(await uploadCount(), 1);
   assert.equal((await call('DELETE', `/api/entries/${created.json.id}`, { cookie: parentCookie })).status, 200);
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(fs.readdirSync(upDir).length, 0, 'uploaded file removed with entry');
+  assert.equal(await uploadCount(), 0, 'uploaded file removed with entry');
 });
 
 test('rejects bad uploads and invalid fields without leaving files behind', async () => {
@@ -113,7 +122,7 @@ test('rejects bad uploads and invalid fields without leaving files behind', asyn
   badDate.append('files', new Blob(['abc'], { type: 'image/png' }), 'a.png');
   assert.equal((await call('POST', '/api/children/1/entries', { cookie: parentCookie, form: badDate })).status, 400);
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(fs.readdirSync(path.join(dataDir, 'uploads')).length, 0);
+  assert.equal(await uploadCount(), 0);
 });
 
 test('dashboard resources: activities, events, ladder, summary', async () => {
@@ -608,7 +617,7 @@ test('"your own storage": parents only; the small portfolio has records and a re
   assert.match(light.json.files['portfolio.html'], /Kaizen Folio/);
   assert.ok(JSON.parse(light.json.files['manifest.json']).moments >= 0);
   const csp = light.res.headers.get('content-security-policy');
-  assert.match(csp, /script-src 'self' https:\/\/accounts\.google\.com\/gsi\/client;/);
+  assert.match(csp, /script-src 'self' 'wasm-unsafe-eval' https:\/\/accounts\.google\.com\/gsi\/client;/);
   assert.match(csp, /connect-src 'self' https:\/\/www\.googleapis\.com https:\/\/accounts\.google\.com;/);
-  assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval|\*/);
+  assert.doesNotMatch(csp, /unsafe-inline|(?<!wasm-)unsafe-eval|\*/);
 });

@@ -75,6 +75,30 @@ async function api(method, url, body) {
   return data;
 }
 
+/* ---------- where the data lives: the hosted server, or private mode (this browser, via engine.js) ---------- */
+const Mode = {
+  async get() {
+    try {
+      const r = await fetch('/__engine/mode', { cache: 'no-store' });
+      if (r.ok && (r.headers.get('content-type') || '').includes('json')) return (await r.json()).mode;
+    } catch { /* no service worker yet */ }
+    return 'hosted';
+  },
+  async set(mode) {
+    let r;
+    try { r = await fetch('/__engine/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) }); } catch { /* handled below */ }
+    if (!r || !r.ok || !(r.headers.get('content-type') || '').includes('json')) throw new Error('This browser is still getting ready for private mode. Reload the page once and try again.');
+    return mode;
+  },
+};
+async function switchMode(to) {
+  const msg = to === 'local'
+    ? 'Private mode keeps a separate portfolio that lives only in this browser, and nothing is sent to our server. It starts empty. What you have on the hosted version is not changed or copied. Photos stay on this device, so save a copy to your own Drive under Family → Your own storage.'
+    : 'Go back to the hosted version? Your private portfolio stays on this device and you can return to it any time.';
+  if (!(await confirmBox(msg, to === 'local' ? 'Use private mode' : 'Use hosted'))) return;
+  try { await Mode.set(to); state.mode = to; state.user = null; state.children = []; boot(); } catch (ex) { toast(ex.message); }
+}
+
 function toast(msg) {
   const t = h('div', { class: 'toast', role: 'status' }, msg);
   document.body.append(t);
@@ -188,6 +212,7 @@ async function boot() {
   // A sleeping free host can take a minute to answer: after a moment, show the welcome page instead of a blank screen.
   const slow = setTimeout(renderWaking, 700);
   try {
+    state.mode = await Mode.get();
     const me = await api('GET', '/api/me');
     clearTimeout(slow);
     if (!me.user) return renderAuth(me.needsSetup);
@@ -317,7 +342,10 @@ function renderAuth(needsSetup) {
       h('h1', null, kid ? 'Hi there! 👋' : 'Kaizen Folio'),
       h('p', { class: 'tag' }, tag),
       invitedOnly ? invitedNote : form,
-      swap),
+      swap,
+      !kid && h('p', { class: 'swap small' }, state.mode === 'local'
+        ? ['🔒 Private mode: your data stays in this browser. ', h('button', { type: 'button', class: 'link', onclick: () => switchMode('hosted') }, 'Use the hosted version')]
+        : h('button', { type: 'button', class: 'link', onclick: () => switchMode('local') }, '🔒 Keep my data only on this device'))),
     !kid && welcomeSection()));
     form.querySelector('input')?.focus();
   };
@@ -1427,6 +1455,13 @@ async function viewSettings(main) {
         h('div', { class: 'main' }, h('div', { class: 'title' }, 'Download everything'),
           h('div', { class: 'small muted' }, 'One ZIP with every moment, the original photos and files, and a page that opens offline. Keep a copy somewhere safe — it’s your family’s record.')),
         h('a', { class: 'btn', href: '/api/export', download: '' }, '⬇️ Download')));
+    parts.push(
+      h('div', { class: 'card item' },
+        h('div', { class: 'main' }, h('div', { class: 'title' }, state.mode === 'local' ? '🔒 Private mode is on' : 'Where your data lives'),
+          h('div', { class: 'small muted' }, state.mode === 'local'
+            ? 'Your portfolio lives only in this browser. Save a copy to your own Drive below so it can never be lost.'
+            : 'Now: on the hosted server. Private mode keeps a separate portfolio only in this browser.')),
+        h('button', { class: 'btn', onclick: () => switchMode(state.mode === 'local' ? 'hosted' : 'local') }, state.mode === 'local' ? 'Use hosted' : 'Use private mode')));
     parts.push(...await vaultSection());
 
     // Buddy pictures: parents add them, the child chooses one by tapping Buddy.
