@@ -1,9 +1,9 @@
 {
   "name": "ankur",
   "version": "0.1.0",
-  "description": "Kaizen Folio \u2014 a private growth portfolio, extra-curricular tracker and parent dashboard for children.",
+  "description": "Kaizen Folio — a private growth portfolio, extra-curricular tracker and parent dashboard for children.",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "main": "server.js",
   "engines": {
     "node": ">=22.13"
@@ -13,11 +13,17 @@
     "dev": "node --watch server.js",
     "test": "node --test --test-timeout=30000",
     "seed": "node scripts/seed-demo.js",
-    "seed:reset": "node scripts/seed-demo.js --reset"
+    "seed:reset": "node scripts/seed-demo.js --reset",
+    "build:engine": "node scripts/build-engine.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
     "express": "^5.2.1",
     "multer": "^2.4.0"
+  },
+  "devDependencies": {
+    "buffer": "^6.0.3",
+    "esbuild": "^0.28.2",
+    "sql.js": "^1.17.0"
   }
 }

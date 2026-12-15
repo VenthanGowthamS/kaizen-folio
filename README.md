@@ -136,3 +136,7 @@ To add an area, add one line to `CATS` in `public/catalog.js` and a colour in `s
 Per-moment visibility (hide some from family) · yearly highlight reels · reminders for upcoming events · ICSE/ISC and other systems · S3 storage for media · multi-family hosting.
 
 See [docs/WHY.md](docs/WHY.md) for the deeper reasoning, honest weaknesses, and how we'll test whether it's worth keeping.
+
+## Licence
+
+Free and open source under the [MIT License](LICENSE). Use it, change it, host it for your own family or school, no strings and nothing to buy. Third-party notices are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

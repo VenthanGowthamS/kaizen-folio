@@ -21,12 +21,22 @@ async function call(method, url, { body, cookie, form } = {}) {
   try { json = JSON.parse(text); } catch { /* not json */ }
   return { status: res.status, json, text, res };
 }
+// How many uploaded files exist: the server's upload folder, or the engine's own file list.
+const uploadCount = async () => (process.env.KF_ENGINE
+  ? (await call('GET', '/__engine/files')).json.files.length
+  : fs.readdirSync(path.join(dataDir, 'uploads')).length);
 const cookieOf = (res) => (res.headers.get('set-cookie') || '').split(';')[0];
 
+// KF_ENGINE=1 runs every test below against the in-browser engine (public/engine.js) instead of the Node server.
 before(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ankur-test-'));
-  const app = createApp({ dataDir });
-  await new Promise((r) => { server = app.listen(0, r); });
+  if (process.env.KF_ENGINE) {
+    ({ server } = await require('./engine-server').startEngineServer());
+    await new Promise((r) => { server.listen(0, r); });
+  } else {
+    const app = createApp({ dataDir });
+    await new Promise((r) => { server = app.listen(0, r); });
+  }
   base = `http://127.0.0.1:${server.address().port}`;
 });
 after(() => { server.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
@@ -95,11 +105,10 @@ test('entries with media: create, list, serve privately, edit, delete', async ()
   const edit = await call('PUT', `/api/entries/${created.json.id}`, { cookie: parentCookie, body: { title: 'Peacock (final)' } });
   assert.equal(edit.json.title, 'Peacock (final)');
 
-  const upDir = path.join(dataDir, 'uploads');
-  assert.equal(fs.readdirSync(upDir).length, 1);
+  assert.equal(await uploadCount(), 1);
   assert.equal((await call('DELETE', `/api/entries/${created.json.id}`, { cookie: parentCookie })).status, 200);
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(fs.readdirSync(upDir).length, 0, 'uploaded file removed with entry');
+  assert.equal(await uploadCount(), 0, 'uploaded file removed with entry');
 });
 
 test('rejects bad uploads and invalid fields without leaving files behind', async () => {
@@ -113,7 +122,7 @@ test('rejects bad uploads and invalid fields without leaving files behind', asyn
   badDate.append('files', new Blob(['abc'], { type: 'image/png' }), 'a.png');
   assert.equal((await call('POST', '/api/children/1/entries', { cookie: parentCookie, form: badDate })).status, 400);
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(fs.readdirSync(path.join(dataDir, 'uploads')).length, 0);
+  assert.equal(await uploadCount(), 0);
 });
 
 test('dashboard resources: activities, events, ladder, summary', async () => {
@@ -589,4 +598,30 @@ test('login limits apply per account, not just per IP', async () => {
   // ...but the account itself stays locked after 10 wrong guesses, even with the right password.
   assert.equal((await call('POST', '/api/login', { body: { email: 'UNCLE@x.com', password: 'uncle-pass1' } })).status, 429, 'account locked, any capitalisation');
   assert.equal((await call('POST', '/api/login', { body: { email: 'g@x.com', password: 'grandma-pass' } })).status, 200, 'other accounts are not affected');
+});
+
+test('"your own storage": parents only; the small portfolio has records and a readable page but no photos; CSP allows Google and nothing else', async () => {
+  assert.equal((await call('GET', '/api/export/light')).status, 401);
+  assert.equal((await call('GET', '/api/export/light', { cookie: familyCookie })).status, 403, 'parents only');
+  // The Google client id is public by design (it is in every sign-in page), and a new device needs it before anyone can sign in.
+  const cfg = await call('GET', '/api/vault-config');
+  assert.equal(cfg.status, 200);
+  assert.deepEqual(Object.keys(cfg.json), ['googleClientId'], 'nothing else is exposed');
+  assert.equal(typeof cfg.json.googleClientId, 'string');
+  const light = await call('GET', '/api/export/light', { cookie: parentCookie });
+  assert.equal(light.status, 200);
+  assert.equal(light.res.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(Object.keys(light.json.files).sort(), ['README.txt', 'kaizen-folio.json', 'manifest.json', 'portfolio.html']);
+  const data = JSON.parse(light.json.files['kaizen-folio.json']);
+  assert.ok(data.children.length >= 1);
+  assert.doesNotMatch(light.json.files['kaizen-folio.json'], /password_hash|token_hash|"email"/i, 'no secrets or sign-in details in the copy');
+  assert.match(light.json.files['portfolio.html'], /Kaizen Folio/);
+  assert.ok(JSON.parse(light.json.files['manifest.json']).moments >= 0);
+  const csp = light.res.headers.get('content-security-policy');
+  assert.match(csp, /script-src 'self' 'wasm-unsafe-eval' https:\/\/accounts\.google\.com\/gsi\/client;/);
+  const connect = csp.split('; ').find((d) => d.startsWith('connect-src')).split(' ').slice(1);
+  assert.deepEqual(connect, ["'self'", 'https://www.googleapis.com', 'https://accounts.google.com', 'https://*.amazonaws.com', 'https://*.r2.cloudflarestorage.com',
+    'https://*.backblazeb2.com', 'https://*.wasabisys.com', 'https://*.blob.core.windows.net'], 'the page may talk to Google, the known S3-compatible hosts and Azure Blob, and nothing else');
+  assert.doesNotMatch(csp, /unsafe-inline|(?<!wasm-)unsafe-eval/);
+  assert.ok(!csp.split(/[ ;]/).some((t) => t === '*' || t === 'https:' || t === 'http:'), 'no bare wildcard sources');
 });

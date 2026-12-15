@@ -72,7 +72,32 @@ async function api(method, url, body) {
   try { data = await res.json(); } catch { /* empty */ }
   if (res.status === 401 && state.user) { state.user = null; boot(); throw new Error('Please sign in again'); }
   if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+  if (method !== 'GET' && state.mode === 'local') AutoSave.touch(); // private mode: keep the backup fresh
   return data;
+}
+
+/* ---------- where the data lives: the hosted server, or private mode (this browser, via engine.js) ---------- */
+const Mode = {
+  async get() {
+    try {
+      const r = await fetch('/__engine/mode', { cache: 'no-store' });
+      if (r.ok && (r.headers.get('content-type') || '').includes('json')) return (await r.json()).mode;
+    } catch { /* no service worker yet */ }
+    return 'hosted';
+  },
+  async set(mode) {
+    let r;
+    try { r = await fetch('/__engine/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) }); } catch { /* handled below */ }
+    if (!r || !r.ok || !(r.headers.get('content-type') || '').includes('json')) throw new Error('This browser is still getting ready for private mode. Reload the page once and try again.');
+    return mode;
+  },
+};
+async function switchMode(to) {
+  const msg = to === 'local'
+    ? 'Private mode keeps a separate portfolio that lives only in this browser, and nothing is sent to our server. It starts empty. What you have on the hosted version is not changed or copied. Photos stay on this device, so save a copy to your own Drive under Family → Your own storage.'
+    : 'Go back to the hosted version? Your private portfolio stays on this device and you can return to it any time.';
+  if (!(await confirmBox(msg, to === 'local' ? 'Use private mode' : 'Use hosted'))) return;
+  try { await Mode.set(to); state.mode = to; state.user = null; state.children = []; boot(); } catch (ex) { toast(ex.message); }
 }
 
 function toast(msg) {
@@ -188,6 +213,7 @@ async function boot() {
   // A sleeping free host can take a minute to answer: after a moment, show the welcome page instead of a blank screen.
   const slow = setTimeout(renderWaking, 700);
   try {
+    state.mode = await Mode.get();
     const me = await api('GET', '/api/me');
     clearTimeout(slow);
     if (!me.user) return renderAuth(me.needsSetup);
@@ -317,7 +343,12 @@ function renderAuth(needsSetup) {
       h('h1', null, kid ? 'Hi there! 👋' : 'Kaizen Folio'),
       h('p', { class: 'tag' }, tag),
       invitedOnly ? invitedNote : form,
-      swap),
+      swap,
+      setup && state.mode === 'local' && h('p', { class: 'swap small' }, 'Used Kaizen Folio before? ',
+        h('button', { type: 'button', class: 'link', onclick: async () => { const kit = await getVaultKit(); if (kit) addStorage(kit, { restoreAfter: true }); } }, '☁️ Restore from my backup')),
+      !kid && h('p', { class: 'swap small' }, state.mode === 'local'
+        ? ['🔒 Private mode: your data stays in this browser. ', h('button', { type: 'button', class: 'link', onclick: () => switchMode('hosted') }, 'Use the hosted version')]
+        : h('button', { type: 'button', class: 'link', onclick: () => switchMode('local') }, '🔒 Keep my data only on this device'))),
     !kid && welcomeSection()));
     form.querySelector('input')?.focus();
   };
@@ -1348,6 +1379,188 @@ function ladderForm(c, step, all) {
   });
 }
 
+/* ---------- your own storage (Google Drive) ---------- */
+let vaultKit = null;
+// One shared Drive connection for the whole page: the Google token lives in memory only.
+async function getVaultKit() {
+  const V = window.Vault;
+  if (!V) return null;
+  let clientId = '';
+  try {
+    clientId = (await api('GET', '/api/vault-config')).googleClientId || '';
+    try { localStorage.setItem('kaizen.gclient', clientId); } catch { /* fine */ }
+  } catch { try { clientId = localStorage.getItem('kaizen.gclient') || ''; } catch { /* offline and never seen */ } }
+  if (!vaultKit || vaultKit.clientId !== clientId) {
+    const auth = V.makeAuth({ clientId });
+    vaultKit = { V, clientId, auth, store: V.makeStore(localStorage),
+      drive: V.makeDrive({ getToken: () => auth.getToken() }),                       // may open the Google window (after a tap)
+      silentDrive: V.makeDrive({ getToken: () => auth.getToken({ interactive: false }) }) }; // never opens anything
+    const P = window.Providers;
+    vaultKit.handles = P && P.makeHandleStore();
+    // The right client for a saved storage (Google Drive, S3-compatible, Azure, or a folder on this computer).
+    vaultKit.open = (item, silent = false) => P.open(item, { drive: vaultKit.drive, silentDrive: vaultKit.silentDrive, silent, handles: vaultKit.handles });
+  }
+  return vaultKit;
+}
+
+// Private mode keeps the only copy in this browser, so changes are backed up to the default storage a little after you stop.
+const AutoSave = {
+  timer: null, busy: false, again: false,
+  touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.run(false), 20000); },
+  chip(kind) {
+    let el = document.getElementById('save-chip');
+    if (!kind) { el?.remove(); return; }
+    if (!el) { el = h('button', { id: 'save-chip', class: 'save-chip', type: 'button', onclick: () => AutoSave.run(true) }); document.body.append(el); }
+    el.disabled = kind === 'saving';
+    el.textContent = { saving: '☁️ Saving to your Drive…', needs: '☁️ Tap to save to your Drive', failed: '⚠️ Save failed — tap to retry' }[kind];
+  },
+  async run(tapped) {
+    if (this.busy) { this.again = true; return; }
+    const kit = await getVaultKit();
+    const item = kit && kit.store.active();
+    if (!item || (item.kind === 'gdrive' && !kit.auth.configured())) return;
+    this.busy = true;
+    this.chip('saving');
+    try {
+      const r = await kit.V.backupPrivate({ drive: await kit.open(item, !tapped), store: kit.store, item: kit.store.list().find((x) => x.id === item.id) || item });
+      this.chip(null);
+      if (tapped) toast(`Saved to “${item.label}” (${r.summary})`);
+    } catch (ex) {
+      this.chip(ex.code === 'auth' ? 'needs' : 'failed');
+      if (tapped) toast(ex.message || 'Could not save');
+    } finally { this.busy = false; if (this.again) { this.again = false; this.touch(); } }
+  },
+};
+
+// New phone or laptop: connect to wherever the backup is kept and bring the family back.
+async function restoreInto(kit, item) {
+  toast('Restoring your family — keep this page open…');
+  const drv = await kit.open(item, false);
+  const folder = item.folderId || await drv.ensureFolder();
+  const r = await kit.V.restorePrivate({ drive: drv, folderId: folder });
+  toast(`Restored (${r.photos} photos and files). Sign in with your usual email and password.`);
+  state.user = null; state.children = [];
+  await boot();
+}
+
+function chooseStorageKind(kit) {
+  const P = window.Providers;
+  const kinds = [
+    kit.auth.configured() && ['gdrive', '☁️', 'Google Drive', 'The easiest: sign in with Google.'],
+    ['s3', '🪣', 'S3-compatible bucket', 'AWS S3, Cloudflare R2, Backblaze B2 or Wasabi.'],
+    ['azure', '🔷', 'Azure Blob', 'A link you create in the Azure portal.'],
+    P && P.supportsFolders() && ['folder', '💾', 'Folder or external drive', 'Desktop Chrome or Edge only.'],
+  ].filter(Boolean);
+  return new Promise((resolve) => {
+    const pick = (k) => { closeModal(); resolve(k); };
+    modal([h('h2', null, 'Where should your data be kept?'),
+      h('div', { class: 'stack' }, kinds.map(([k, icon, name, note]) => h('button', { class: 'btn block', type: 'button', onclick: () => pick(k) },
+        `${icon} ${name}`, h('span', { class: 'small muted' }, ` — ${note}`)))),
+      h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => pick(null) }, 'Cancel'))]);
+  });
+}
+
+// Connect a place to keep the family's data. With restoreAfter it is the "new device" path: connect, then bring the backup in.
+async function addStorage(kit, { restoreAfter = false } = {}) {
+  const kind = await chooseStorageKind(kit);
+  if (!kind) return;
+  const { V, store } = kit;
+  const P = window.Providers;
+  const n = store.list().length;
+  const label = { name: 'label', label: 'Name for this storage', required: true, max: 60, default: restoreAfter ? 'Our family backup' : (n ? `Storage ${n + 1}` : 'Our family storage') };
+  const secretHint = 'Use a key that can only reach this one bucket. It stays in this browser and is removed if you forget this storage.';
+  const fields = {
+    gdrive: [{ ...label, hint: 'You will sign in with Google next. This app can only see the “Kaizen Folio” folder it creates, nothing else in your Drive.' }],
+    s3: [label,
+      { name: 'endpoint', label: 'Address', required: true, default: 'https://s3.us-east-1.amazonaws.com', hint: 'AWS: https://s3.REGION.amazonaws.com · Cloudflare R2: https://ACCOUNT.r2.cloudflarestorage.com · Backblaze: https://s3.REGION.backblazeb2.com · Wasabi: https://s3.REGION.wasabisys.com' },
+      { name: 'region', label: 'Region', required: true, default: 'us-east-1', hint: 'Cloudflare R2 uses “auto”.' },
+      { name: 'bucket', label: 'Bucket name', required: true },
+      { name: 'accessKeyId', label: 'Access key ID', required: true },
+      { name: 'secretAccessKey', label: 'Secret access key', type: 'password', required: true, hint: secretHint }],
+    azure: [label, { name: 'sasUrl', label: 'Container SAS link', type: 'password', required: true, hint: 'In the Azure portal: your container → Shared access tokens → permissions Read, Add, Create, Write, List → copy the “Blob SAS URL”. The link is kept in this browser only.' }],
+    folder: [{ ...label, hint: 'You will choose the folder next. A “Kaizen Folio” folder is made inside it. Your browser asks again after a restart.' }],
+  }[kind];
+  openForm({
+    title: restoreAfter ? 'Restore from…' : 'Connect storage', fields, submitLabel: restoreAfter ? 'Connect and restore' : 'Connect',
+    onSubmit: async ({ values }) => {
+      let handle = null;
+      if (kind === 'folder') handle = await window.showDirectoryPicker({ mode: 'readwrite' }).catch(() => { throw new Error('No folder was chosen.'); });
+      const config = kind === 's3'
+        ? { endpoint: values.endpoint.trim(), region: values.region.trim(), bucket: values.bucket.trim(), accessKeyId: values.accessKeyId.trim(), secretAccessKey: values.secretAccessKey.trim() }
+        : kind === 'azure' ? { sasUrl: values.sasUrl.trim() } : null;
+      let folderId; // proving it works BEFORE anything is remembered
+      if (kind === 'gdrive') { await kit.auth.getToken(); folderId = await kit.drive.ensureFolder(); }
+      else if (kind === 'folder') folderId = await P.makeFolder({ handle }).ensureFolder();
+      else folderId = await (await P.open({ kind, config }, {})).ensureFolder();
+      const item = store.add({ kind, label: values.label, folderId, config });
+      if (handle) await kit.handles.put(item.id, handle);
+      if (restoreAfter) {
+        try { await restoreInto(kit, item); } catch (ex) { store.remove(item.id); if (handle) kit.handles.del(item.id); throw ex; }
+        return;
+      }
+      await saveNow(kit, item, true);
+      refresh();
+    },
+  });
+}
+
+// Save to one storage now: everything in private mode, the portfolio (and optionally photos) when hosted.
+async function saveNow(kit, item, withMedia) {
+  const cur = kit.store.list().find((x) => x.id === item.id) || item;
+  const drive = await kit.open(cur, false);
+  const r = state.mode === 'local'
+    ? await kit.V.backupPrivate({ drive, store: kit.store, item: cur })
+    : await kit.V.saveToDrive({ drive, store: kit.store, item: cur, withMedia });
+  toast(`Saved to “${cur.label}” (${r.summary})`);
+  return r;
+}
+
+async function vaultSection() {
+  const kit = await getVaultKit();
+  const P = window.Providers;
+  if (!kit || !P) return [];
+  const { store } = kit;
+  const local = state.mode === 'local';
+  const items = store.list();
+  const active = store.active();
+  const icon = { gdrive: '☁️', s3: '🪣', azure: '🔷', folder: '💾' };
+
+  const save = async (item, withMedia) => {
+    toast(withMedia ? 'Saving — keep this page open…' : 'Saving…');
+    try { await saveNow(kit, item, withMedia); refresh(); } catch (ex) { toast(ex.message || 'Could not save'); }
+  };
+  const restore = async (item) => {
+    if (!(await confirmBox(`Replace what is in this browser with the backup in “${item.label}”?`, 'Restore'))) return;
+    try { await restoreInto(kit, item); } catch (ex) { toast(ex.message || 'Could not restore'); }
+  };
+
+  const rows = items.map((it) => h('div', { class: 'card stack' },
+    h('div', { class: 'item' },
+      h('div', { class: 'main' },
+        h('div', { class: 'title' }, `${icon[it.kind] || '📦'} ${it.label}`, active && active.id === it.id && ' · default'),
+        h('div', { class: 'small muted' }, `${P.KINDS[it.kind] || 'Storage'} · `, it.lastSavedAt ? `Last saved ${new Date(it.lastSavedAt).toLocaleString()} (${it.lastSummary})` : 'Not saved yet'))),
+    h('div', { class: 'row' },
+      local
+        ? [h('button', { class: 'btn small', onclick: () => save(it, true) }, 'Back up now'),
+          h('button', { class: 'btn small ghost', onclick: () => restore(it) }, 'Restore from here')]
+        : [h('button', { class: 'btn small', onclick: () => save(it, false) }, 'Save portfolio'),
+          h('button', { class: 'btn small', onclick: () => save(it, true) }, 'Save with photos')],
+      !(active && active.id === it.id) && h('button', { class: 'btn small ghost', onclick: () => { store.setActive(it.id); refresh(); } }, 'Make default'),
+      h('button', { class: 'btn small danger', onclick: async () => {
+        if (!(await confirmBox(`Forget “${it.label}” on this device? Your files stay where they are. Any key saved for it here is removed.`, 'Forget'))) return;
+        store.remove(it.id); if (it.kind === 'folder') kit.handles.del(it.id); refresh();
+      } }, 'Forget'))));
+
+  return [
+    h('div', { class: 'section-head' }, h('h2', null, 'Your own storage'),
+      h('button', { class: 'btn small', onclick: () => addStorage(kit) }, '＋ Connect storage')),
+    h('p', { class: 'muted small' }, local
+      ? 'Your data lives only in this browser, so connect a place you own. Changes are backed up to the default storage a little after you stop (you may be asked to tap once after reopening the app). You can connect several and switch the default.'
+      : 'Keep a copy of your portfolio in a place you own: Google Drive, an S3-compatible bucket, Azure, or a folder on your computer. You can connect several and pick a default.'),
+    rows.length ? h('div', { class: 'list' }, rows) : h('div', { class: 'card small muted' }, 'Nothing connected yet.'),
+  ];
+}
+
 /* ---------- settings / family ---------- */
 async function viewSettings(main) {
   const c = child();
@@ -1367,6 +1580,14 @@ async function viewSettings(main) {
         h('div', { class: 'main' }, h('div', { class: 'title' }, 'Download everything'),
           h('div', { class: 'small muted' }, 'One ZIP with every moment, the original photos and files, and a page that opens offline. Keep a copy somewhere safe — it’s your family’s record.')),
         h('a', { class: 'btn', href: '/api/export', download: '' }, '⬇️ Download')));
+    parts.push(
+      h('div', { class: 'card item' },
+        h('div', { class: 'main' }, h('div', { class: 'title' }, state.mode === 'local' ? '🔒 Private mode is on' : 'Where your data lives'),
+          h('div', { class: 'small muted' }, state.mode === 'local'
+            ? 'Your portfolio lives only in this browser. Save a copy to your own Drive below so it can never be lost.'
+            : 'Now: on the hosted server. Private mode keeps a separate portfolio only in this browser.')),
+        h('button', { class: 'btn', onclick: () => switchMode(state.mode === 'local' ? 'hosted' : 'local') }, state.mode === 'local' ? 'Use hosted' : 'Use private mode')));
+    parts.push(...await vaultSection());
 
     // Buddy pictures: parents add them, the child chooses one by tapping Buddy.
     const pics = await api('GET', `/api/children/${c.id}/buddies`);
