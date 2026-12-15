@@ -11,7 +11,7 @@ const path = require('path');
 
 const SNAPSHOT_DELAY_MS = 10_000;
 
-function createStorage({ dataDir, env = process.env, fetchImpl = globalThis.fetch } = {}) {
+function createStorage({ dataDir, env = process.env, fetchImpl = globalThis.fetch, restoreAttempts = 4, retryDelayMs = 3000 } = {}) {
   const base = (env.SUPABASE_URL || '').replace(/\/+$/, '');
   const key = env.SUPABASE_SERVICE_KEY || '';
   const bucket = env.SUPABASE_BUCKET || 'kaizen-folio';
@@ -58,9 +58,27 @@ function createStorage({ dataDir, env = process.env, fetchImpl = globalThis.fetc
 
   // On boot: if there is no local database, bring back the latest snapshot. A bucket with no snapshot means a
   // brand-new install. Any other failure must stop the boot: starting empty and then snapshotting would overwrite real data.
+  // The download is retried a few times first: a project that was just restored from "paused" takes a minute to wake.
+  async function downloadWithRetry(k) {
+    let lastErr;
+    for (let attempt = 1; attempt <= restoreAttempts; attempt++) {
+      try { return await download(k); } catch (err) {
+        lastErr = err;
+        console.error(`Storage download of ${k} failed (attempt ${attempt} of ${restoreAttempts}): ${err.message}`);
+        if (attempt < restoreAttempts) await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+      }
+    }
+    const e = new Error(
+      `Cannot reach Supabase storage, so the database cannot be restored and the app will not start empty. ` +
+      `If the Supabase project "${base}" is paused, restore it in the Supabase dashboard, then redeploy on Render. ` +
+      `Last error: ${lastErr.message}`
+    );
+    e.cause = lastErr;
+    throw e;
+  }
   async function restoreDb() {
     if (!enabled || fs.existsSync(dbFile)) return false;
-    const data = await download('db/ankur.db');
+    const data = await downloadWithRetry('db/ankur.db');
     if (!data) return false;
     await fs.promises.mkdir(dataDir, { recursive: true });
     await fs.promises.writeFile(dbFile, data);

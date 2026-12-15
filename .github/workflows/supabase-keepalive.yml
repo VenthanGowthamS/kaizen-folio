@@ -1,0 +1,46 @@
+# Supabase's free tier pauses a project after about a week with no activity, and a paused project
+# stops Kaizen Folio from booting (it restores its database from Supabase Storage on every start).
+# This job touches the project every 3 days so it never goes idle, and FAILS (GitHub emails you)
+# if the project is paused or the database snapshot is missing.
+#
+# One-time setup: GitHub repo -> Settings -> Secrets and variables -> Actions -> add
+#   SUPABASE_URL          e.g. https://abcdefgh.supabase.co   (same value as on Render)
+#   SUPABASE_SERVICE_KEY  (same value as on Render)
+# Note: GitHub switches off scheduled workflows in a repo with no activity for 60 days;
+# any push or a manual "Run workflow" turns it back on.
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: '17 3 */3 * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+    steps:
+      - name: Check secrets are set
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_KEY" ]; then
+            echo "::error::Add SUPABASE_URL and SUPABASE_SERVICE_KEY as repository secrets."
+            exit 1
+          fi
+
+      - name: Ping the database API (best effort)
+        run: |
+          curl -sS -o /dev/null -w "REST API: HTTP %{http_code}\n" --max-time 30 \
+            -H "apikey: $SUPABASE_SERVICE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
+            "${SUPABASE_URL%/}/rest/v1/" || true
+
+      - name: Check the database snapshot can be downloaded (fails if paused)
+        run: |
+          curl -sS --fail --retry 3 --retry-delay 10 --max-time 60 -o /dev/null \
+            -w "Storage snapshot: HTTP %{http_code}, %{size_download} bytes\n" \
+            -H "apikey: $SUPABASE_SERVICE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
+            "${SUPABASE_URL%/}/storage/v1/object/${SUPABASE_BUCKET:-kaizen-folio}/db/ankur.db"

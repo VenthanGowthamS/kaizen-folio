@@ -72,7 +72,7 @@ test('the database comes back after a wipe, with a daily copy kept', async () =>
 
 test('a brand-new install restores nothing; a storage outage stops the boot', async () => {
   assert.equal(await createStorage({ dataDir: tmp(), env, fetchImpl: fakeSupabase().fetchImpl }).restoreDb(), false);
-  await assert.rejects(createStorage({ dataDir: tmp(), env, fetchImpl: fakeSupabase({ failWith: 500 }).fetchImpl }).restoreDb(), /download/);
+  await assert.rejects(createStorage({ dataDir: tmp(), env, fetchImpl: fakeSupabase({ failWith: 500 }).fetchImpl, retryDelayMs: 0 }).restoreDb(), /download/);
 });
 
 test('an existing local database is never overwritten by a restore', async () => {
@@ -82,4 +82,22 @@ test('an existing local database is never overwritten by a restore', async () =>
   fs.writeFileSync(path.join(dir, 'ankur.db'), 'local');
   assert.equal(await createStorage({ dataDir: dir, env, fetchImpl: sb.fetchImpl }).restoreDb(), false);
   assert.equal(fs.readFileSync(path.join(dir, 'ankur.db'), 'utf8'), 'local');
+});
+
+test('a paused Supabase project gives a clear message after retries; a project that wakes up mid-retry still restores', async () => {
+  let calls = 0;
+  const down = async () => { calls++; throw new TypeError('fetch failed'); };
+  await assert.rejects(
+    createStorage({ dataDir: tmp(), env, fetchImpl: down, restoreAttempts: 3, retryDelayMs: 0 }).restoreDb(),
+    /paused[\s\S]*Supabase dashboard/
+  );
+  assert.equal(calls, 3);
+
+  const sb = fakeSupabase();
+  sb.objects.set('db/ankur.db', Buffer.from('db-bytes'));
+  let n = 0;
+  const wakesUp = (url, opts) => (++n < 3 ? Promise.reject(new TypeError('fetch failed')) : sb.fetchImpl(url, opts));
+  const dir = tmp();
+  assert.equal(await createStorage({ dataDir: dir, env, fetchImpl: wakesUp, restoreAttempts: 4, retryDelayMs: 0 }).restoreDb(), true);
+  assert.equal(fs.readFileSync(path.join(dir, 'ankur.db'), 'utf8'), 'db-bytes');
 });
