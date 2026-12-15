@@ -8,7 +8,7 @@ Goal: families keep their portfolio in a place **they** own, so we do not host o
 |------|------|--------|
 | 1 | Connect a Google Drive, keep several storages, pick a default, save a small readable copy (and optionally the full ZIP with photos) into the family's own Drive | **This change** |
 | 2 | Local-first: the working copy lives in the user's browser and syncs to their storage, so our server holds nothing | **Done.** Private mode runs the whole app in the browser (`engine/` bundled into `public/engine.js`, SQLite via sql.js, photos in IndexedDB). Changes auto-back-up to the default Drive about 20 s after you stop; a new device restores from Drive. |
-| 3 | More places: S3-compatible buckets (R2, Backblaze, AWS), Azure Blob, and a local folder or external drive (desktop Chrome/Edge only; iPhone and iPad browsers cannot pick a folder) | Not started |
+| 3 | More places: S3-compatible buckets (R2, Backblaze, AWS), Azure Blob, and a local folder or external drive (desktop Chrome/Edge only; iPhone and iPad browsers cannot pick a folder) | **Done.** S3-compatible buckets, Azure Blob and a local folder, all behind the same small interface (`public/providers.js`). |
 
 ## How step 1 works
 
@@ -45,3 +45,25 @@ Until `GOOGLE_CLIENT_ID` is set, Settings shows "Google Drive is not switched on
 - The Google sign-in is memory-only. After reopening the app a silent save may need one tap on the "Tap to save to your Drive" chip.
 - Not in private mode yet: sample moments, and other family accounts on other devices (one device owns the data; relatives can use the saved `portfolio.html`).
 - Deleted photos stay in Drive until you remove them there.
+
+## More places (step 3)
+
+Everything talks straight from the browser to the owner's storage. The page's Content-Security-Policy only allows `*.amazonaws.com`, `*.r2.cloudflarestorage.com`, `*.backblazeb2.com`, `*.wasabisys.com` and `*.blob.core.windows.net` (plus Google), so a self-hosted MinIO is not supported yet.
+
+**S3-compatible bucket** (AWS S3, Cloudflare R2, Backblaze B2, Wasabi)
+1. Make a bucket and an access key that can only reach that bucket (list, get, put).
+2. Allow this website in the bucket's CORS settings. Example:
+   ```json
+   [{ "AllowedOrigins": ["https://kaizen-folio.onrender.com"], "AllowedMethods": ["GET", "PUT"],
+      "AllowedHeaders": ["*"], "ExposeHeaders": [], "MaxAgeSeconds": 3600 }]
+   ```
+3. In Settings, Connect storage, S3-compatible bucket: address, region (R2 uses `auto`), bucket, access key, secret key. Requests are signed in the browser (AWS Signature V4, checked against the AWS documentation example in `test/providers.test.js`). The key is kept in this browser only and removed when the storage is forgotten.
+
+**Azure Blob**
+1. Create a container, enable CORS for Blob service (allowed origin = this site; methods GET, PUT; headers `*`).
+2. Container, Shared access tokens: permissions Read, Add, Create, Write, List and an expiry far enough ahead. Copy the Blob SAS URL and paste it. Revoking or letting it expire stops access.
+
+**Folder or external drive** (desktop Chrome or Edge only)
+Choose a folder; a "Kaizen Folio" folder is made inside. The folder handle lives in this browser's IndexedDB. After a restart the browser asks for permission again, which shows as the "Tap to save" chip. iPhone and iPad browsers cannot pick folders.
+
+Files are the same everywhere: `kaizen-folio.json`, `portfolio.html`, `README.txt`, `manifest.json`, and in private mode `kaizen-private.db` plus `media-<name>` for each photo.

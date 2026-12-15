@@ -619,6 +619,9 @@ test('"your own storage": parents only; the small portfolio has records and a re
   assert.ok(JSON.parse(light.json.files['manifest.json']).moments >= 0);
   const csp = light.res.headers.get('content-security-policy');
   assert.match(csp, /script-src 'self' 'wasm-unsafe-eval' https:\/\/accounts\.google\.com\/gsi\/client;/);
-  assert.match(csp, /connect-src 'self' https:\/\/www\.googleapis\.com https:\/\/accounts\.google\.com;/);
-  assert.doesNotMatch(csp, /unsafe-inline|(?<!wasm-)unsafe-eval|\*/);
+  const connect = csp.split('; ').find((d) => d.startsWith('connect-src')).split(' ').slice(1);
+  assert.deepEqual(connect, ["'self'", 'https://www.googleapis.com', 'https://accounts.google.com', 'https://*.amazonaws.com', 'https://*.r2.cloudflarestorage.com',
+    'https://*.backblazeb2.com', 'https://*.wasabisys.com', 'https://*.blob.core.windows.net'], 'the page may talk to Google, the known S3-compatible hosts and Azure Blob, and nothing else');
+  assert.doesNotMatch(csp, /unsafe-inline|(?<!wasm-)unsafe-eval/);
+  assert.ok(!csp.split(/[ ;]/).some((t) => t === '*' || t === 'https:' || t === 'http:'), 'no bare wildcard sources');
 });

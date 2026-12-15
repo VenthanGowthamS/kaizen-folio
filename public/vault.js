@@ -1,7 +1,8 @@
 /* "Your own storage": the family's copy of their portfolio lives in a place THEY own (their Google Drive),
    not on our server. This file holds three small pieces:
      - makeStore:  the list of storages a family has set up, which one is the default, when each was last saved.
-                   Saved in this browser only. It never holds a password or token.
+                   Saved in this browser only. Google sign-in tokens are never saved; keys for a bucket or a link for Azure
+                   (which the owner typed in) are kept here, in this browser only, and removed when the storage is forgotten.
      - makeDrive:  a tiny Google Drive client. It only ever sees the folder this app created
                    (the drive.file scope), so it cannot read the rest of someone's Drive.
      - saveToDrive: copies the small portfolio (and, optionally, the full ZIP with photos) into the folder.
@@ -38,9 +39,9 @@
     return {
       list: () => read().items,
       active: () => { const d = read(); return d.items.find((x) => x.id === d.active) || d.items[0] || null; },
-      add({ kind, label, folderId, account }) {
+      add({ kind, label, folderId, account, config }) {
         const d = read();
-        const item = { id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, kind, label: String(label || '').trim() || 'My storage', folderId: folderId || null, account: account || null, lastSavedAt: null, lastSummary: null };
+        const item = { id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, kind, label: String(label || '').trim() || 'My storage', folderId: folderId || null, account: account || null, config: config || null, lastSavedAt: null, lastSummary: null };
         d.items.push(item);
         if (!d.active) d.active = item.id;
         write(d);

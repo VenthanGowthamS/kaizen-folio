@@ -4,8 +4,8 @@
 // with SQLite in WebAssembly), so the family's data stays in this browser and never reaches our server.
 importScripts('/engine.js');
 
-const CACHE = 'kaizen-shell-v11';
-const SHELL = ['/', '/style.css', '/theme.js', '/catalog.js', '/worldmap.js', '/vault.js', '/app.js', '/engine.js', '/icon.svg', '/manifest.webmanifest'];
+const CACHE = 'kaizen-shell-v12';
+const SHELL = ['/', '/style.css', '/theme.js', '/catalog.js', '/worldmap.js', '/vault.js', '/providers.js', '/app.js', '/engine.js', '/icon.svg', '/manifest.webmanifest'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));

@@ -226,7 +226,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
       "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; " +
         "style-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://accounts.google.com/gsi/client; " +
         // Google Drive: the browser talks to Google directly with the family's own sign-in; our server never sees that token.
-        "connect-src 'self' https://www.googleapis.com https://accounts.google.com; " +
+        "connect-src 'self' https://www.googleapis.com https://accounts.google.com https://*.amazonaws.com https://*.r2.cloudflarestorage.com https://*.backblazeb2.com https://*.wasabisys.com https://*.blob.core.windows.net; " +
         "frame-src https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     );
     next();
