@@ -7,7 +7,7 @@ const multer = require('multer');
 const bcrypt = require('bcryptjs');
 const { openDb, seedLadder, tx } = require('./db');
 const { addSampleContent, removeSampleContent, refreshSamples } = require('./demo-content');
-const { streamExport } = require('./export');
+const { streamExport, lightBundle } = require('./export');
 const { createStorage } = require('./storage');
 
 const catalog = require('./public/catalog');
@@ -224,7 +224,10 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     res.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; " +
-        "style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        "style-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; " +
+        // Google Drive: the browser talks to Google directly with the family's own sign-in; our server never sees that token.
+        "connect-src 'self' https://www.googleapis.com https://accounts.google.com; " +
+        "frame-src https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     );
     next();
   });
@@ -700,6 +703,13 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
       await streamExport(res, db, uploadDir, catalog);
     }
     catch (err) { if (res.headersSent) res.destroy(err); else next(err); }
+  });
+
+  // ---- "Your own storage": settings for saving a copy to the family's own Google Drive (the browser does the uploading)
+  app.get('/api/vault-config', requireParent, (req, res) => res.json({ googleClientId: process.env.GOOGLE_CLIENT_ID || '' }));
+  app.get('/api/export/light', requireParent, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ files: lightBundle(db, catalog) });
   });
 
   // ---- dashboard summary

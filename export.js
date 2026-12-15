@@ -166,4 +166,16 @@ async function streamExport(res, db, uploadDir, catalog) {
   await zip.finish();
 }
 
-module.exports = { streamExport, ZipStream };
+// The small copy kept in a family's own storage: records + a readable page, no photos or files (those travel in the full ZIP).
+function lightBundle(db, catalog) {
+  const bundle = collect(db, catalog);
+  const moments = bundle.data.children.reduce((n, c) => n + c.entries.length, 0);
+  return {
+    'kaizen-folio.json': JSON.stringify(bundle.data, null, 2),
+    'portfolio.html': indexHtml(bundle),
+    'README.txt': README,
+    'manifest.json': JSON.stringify({ app: 'Kaizen Folio', format: bundle.data.format, saved_at: bundle.data.exported_at, children: bundle.data.children.length, moments, media_files: bundle.files.length }, null, 2),
+  };
+}
+
+module.exports = { streamExport, ZipStream, lightBundle };

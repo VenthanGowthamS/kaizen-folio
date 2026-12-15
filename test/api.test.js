@@ -590,3 +590,25 @@ test('login limits apply per account, not just per IP', async () => {
   assert.equal((await call('POST', '/api/login', { body: { email: 'UNCLE@x.com', password: 'uncle-pass1' } })).status, 429, 'account locked, any capitalisation');
   assert.equal((await call('POST', '/api/login', { body: { email: 'g@x.com', password: 'grandma-pass' } })).status, 200, 'other accounts are not affected');
 });
+
+test('"your own storage": parents only; the small portfolio has records and a readable page but no photos; CSP allows Google and nothing else', async () => {
+  assert.equal((await call('GET', '/api/vault-config')).status, 401);
+  assert.equal((await call('GET', '/api/export/light', { cookie: familyCookie })).status, 403, 'parents only');
+  assert.equal((await call('GET', '/api/vault-config', { cookie: familyCookie })).status, 403, 'parents only');
+  const cfg = await call('GET', '/api/vault-config', { cookie: parentCookie });
+  assert.equal(cfg.status, 200);
+  assert.equal(typeof cfg.json.googleClientId, 'string');
+  const light = await call('GET', '/api/export/light', { cookie: parentCookie });
+  assert.equal(light.status, 200);
+  assert.equal(light.res.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(Object.keys(light.json.files).sort(), ['README.txt', 'kaizen-folio.json', 'manifest.json', 'portfolio.html']);
+  const data = JSON.parse(light.json.files['kaizen-folio.json']);
+  assert.ok(data.children.length >= 1);
+  assert.doesNotMatch(light.json.files['kaizen-folio.json'], /password_hash|token_hash|"email"/i, 'no secrets or sign-in details in the copy');
+  assert.match(light.json.files['portfolio.html'], /Kaizen Folio/);
+  assert.ok(JSON.parse(light.json.files['manifest.json']).moments >= 0);
+  const csp = light.res.headers.get('content-security-policy');
+  assert.match(csp, /script-src 'self' https:\/\/accounts\.google\.com\/gsi\/client;/);
+  assert.match(csp, /connect-src 'self' https:\/\/www\.googleapis\.com https:\/\/accounts\.google\.com;/);
+  assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval|\*/);
+});

@@ -1,0 +1,37 @@
+# Your own storage
+
+Goal: families keep their portfolio in a place **they** own, so we do not host or control their children's data.
+
+## Where this stands
+
+| Step | What | Status |
+|------|------|--------|
+| 1 | Connect a Google Drive, keep several storages, pick a default, save a small readable copy (and optionally the full ZIP with photos) into the family's own Drive | **This change** |
+| 2 | Local-first: the working copy lives in the user's browser and syncs to their storage, so our server holds nothing | Not started (the big one) |
+| 3 | More places: S3-compatible buckets (R2, Backblaze, AWS), Azure Blob, and a local folder or external drive (desktop Chrome/Edge only; iPhone and iPad browsers cannot pick a folder) | Not started |
+
+## How step 1 works
+
+- The browser signs in to Google (Google Identity Services) and talks to Google Drive **directly**. The access token lives in memory only and never reaches our server.
+- Scope is `drive.file`: the app can only see the "Kaizen Folio" folder it creates, nothing else in the Drive.
+- The list of connected storages is kept in this browser (`localStorage`, key `kaizen.storages.v1`). It holds names, folder ids and last-saved times, never a token.
+- **Save portfolio** writes four small files, replacing them each time (no pile-up): `kaizen-folio.json` (every record), `portfolio.html` (a readable page), `README.txt`, `manifest.json`.
+- **Save with photos** also writes `kaizen-folio-latest.zip`, the same archive as "Download everything".
+- If the folder is deleted in Drive, the next save makes a new one.
+- Server side: `GET /api/vault-config` (the public client id) and `GET /api/export/light` (the small copy), both parents-only. The Content-Security-Policy allows only `accounts.google.com/gsi/client` and `www.googleapis.com` in addition to this site.
+
+## Turning it on (one-time, by the app owner)
+
+1. Google Cloud Console: create a project and enable the **Google Drive API**.
+2. OAuth consent screen: type External, add the `.../auth/drive.file` scope. While in "Testing", add each family's Google address as a test user (limit 100, and Google shows an "unverified app" notice). Publish to production when ready; `drive.file` is a non-sensitive scope, but check Google's current rules at that point.
+3. Credentials: create an **OAuth client ID**, type Web application. Authorized JavaScript origins: `https://kaizen-folio.onrender.com`, `https://www.kaizenfolio.com`, `https://kaizenfolio.com`.
+4. Copy the Client ID (it is public, not a secret) into the Render environment variable `GOOGLE_CLIENT_ID` and redeploy.
+
+Until `GOOGLE_CLIENT_ID` is set, Settings shows "Google Drive is not switched on yet".
+
+## Known limits of step 1
+
+- The hosted app is still the working copy; Drive holds a safety copy. Step 2 removes that.
+- "Save with photos" builds the ZIP in the browser's memory. Very large libraries (many videos) may not fit on a phone; the small copy always works.
+- Saving is manual. Automatic saving after each change comes with step 2.
+- Restoring from Drive is not built yet; the ZIP and JSON are plain files the family can open or re-import later.

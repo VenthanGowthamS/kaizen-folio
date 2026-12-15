@@ -1348,6 +1348,66 @@ function ladderForm(c, step, all) {
   });
 }
 
+/* ---------- your own storage (Google Drive) ---------- */
+let vaultAuth = null;
+let vaultAuthFor = null;
+async function vaultSection() {
+  const V = window.Vault;
+  if (!V) return [];
+  const store = V.makeStore(localStorage);
+  let cfg = { googleClientId: '' };
+  try { cfg = await api('GET', '/api/vault-config'); } catch { /* shown as "not set up" */ }
+  if (!vaultAuth || vaultAuthFor !== cfg.googleClientId) { vaultAuth = V.makeAuth({ clientId: cfg.googleClientId }); vaultAuthFor = cfg.googleClientId; }
+  const drive = V.makeDrive({ getToken: () => vaultAuth.getToken() });
+  const items = store.list();
+  const active = store.active();
+
+  const save = async (item, withMedia) => {
+    toast(withMedia ? 'Saving to your Drive — keep this page open…' : 'Saving to your Drive…');
+    try {
+      const r = await V.saveToDrive({ drive, store, item: store.list().find((x) => x.id === item.id) || item, withMedia });
+      toast(`Saved to “${item.label}” (${r.summary})`);
+      refresh();
+    } catch (ex) { toast(ex.message || 'Could not save'); }
+  };
+  const connect = () => openForm({
+    title: 'Connect Google Drive',
+    fields: [{ name: 'label', label: 'Name for this storage', required: true, max: 60, default: items.length ? `Drive ${items.length + 1}` : 'Our family Drive',
+      hint: 'You will sign in with Google next. This app can only see the “Kaizen Folio” folder it creates, nothing else in your Drive.' }],
+    submitLabel: 'Sign in with Google',
+    onSubmit: async ({ values }) => {
+      await vaultAuth.getToken();
+      const folderId = await drive.ensureFolder();
+      const item = store.add({ kind: 'gdrive', label: values.label, folderId });
+      await V.saveToDrive({ drive, store, item, withMedia: false });
+      toast('Connected. A copy of your portfolio is now in your Drive.');
+      refresh();
+    },
+  });
+
+  const rows = items.map((it) => h('div', { class: 'card stack' },
+    h('div', { class: 'item' },
+      h('div', { class: 'main' },
+        h('div', { class: 'title' }, `☁️ ${it.label}`, active && active.id === it.id && ' · default'),
+        h('div', { class: 'small muted' }, it.lastSavedAt ? `Last saved ${new Date(it.lastSavedAt).toLocaleString()} (${it.lastSummary})` : 'Not saved yet'))),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn small', onclick: () => save(it, false) }, 'Save portfolio'),
+      h('button', { class: 'btn small', onclick: () => save(it, true) }, 'Save with photos'),
+      !(active && active.id === it.id) && h('button', { class: 'btn small ghost', onclick: () => { store.setActive(it.id); refresh(); } }, 'Make default'),
+      h('button', { class: 'btn small danger', onclick: async () => {
+        if (!(await confirmBox(`Forget “${it.label}” on this device? Your files stay in Google Drive.`, 'Forget'))) return;
+        store.remove(it.id); refresh();
+      } }, 'Forget'))));
+
+  return [
+    h('div', { class: 'section-head' }, h('h2', null, 'Your own storage'),
+      vaultAuth.configured() && h('button', { class: 'btn small', onclick: connect }, '＋ Connect Google Drive')),
+    h('p', { class: 'muted small' }, 'Keep a copy of your portfolio in a place you own. We never see your Google password, and the sign-in stays in this browser. You can connect more than one and pick a default.'),
+    !vaultAuth.configured() && h('div', { class: 'card small muted' }, 'Google Drive is not switched on yet. The app owner needs to add a Google client ID (GOOGLE_CLIENT_ID) on the server.'),
+    rows.length ? h('div', { class: 'list' }, rows) : (vaultAuth.configured() && h('div', { class: 'card small muted' }, 'Nothing connected yet.')),
+  ];
+}
+
 /* ---------- settings / family ---------- */
 async function viewSettings(main) {
   const c = child();
@@ -1367,6 +1427,7 @@ async function viewSettings(main) {
         h('div', { class: 'main' }, h('div', { class: 'title' }, 'Download everything'),
           h('div', { class: 'small muted' }, 'One ZIP with every moment, the original photos and files, and a page that opens offline. Keep a copy somewhere safe — it’s your family’s record.')),
         h('a', { class: 'btn', href: '/api/export', download: '' }, '⬇️ Download')));
+    parts.push(...await vaultSection());
 
     // Buddy pictures: parents add them, the child chooses one by tapping Buddy.
     const pics = await api('GET', `/api/children/${c.id}/buddies`);
