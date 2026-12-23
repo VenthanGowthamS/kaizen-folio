@@ -102,7 +102,7 @@ npm test       # 26 API tests
 - the SQLite database is snapshotted ~10 s after any change (and on shutdown), plus one copy per day under `db/daily/`;
 - on boot, if there is no local database, the latest snapshot is restored. If the bucket can't be reached the app refuses to start rather than begin empty and overwrite real data.
 
-Setup: create a Supabase project and a **private** bucket named `kaizen-folio`; in Render set `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` (the service key stays on the server only). Free-tier trade-offs: Render sleeps after ~15 min idle (first visit takes 30–50 s) and Supabase pauses a project after a week with no activity. Sample moments' pictures are not mirrored; they are demo content only.
+Setup: create a Supabase project and a **private** bucket named `kaizen-folio`; in Render set `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` (the service key stays on the server only). Free-tier trade-offs: Render sleeps after ~15 min idle (first visit takes 30–50 s) and Supabase pauses a project after a week with no activity (a GitHub Actions job calls the app's `/api/health` every 3 days, which reads from Supabase, to prevent that; it needs no secrets, but in your own copy set the repository variable `APP_URL` to your app's address). Sample moments' pictures are not mirrored; they are demo content only.
 
 **Static files at the edge.** `wrangler.toml` publishes `public/` to Cloudflare so the app opens instantly even when Render is asleep; only `/api`, `/media` and `/buddy-pic` go to Render. After changing anything in `public/`, run `npx wrangler deploy` (log in once with `npx wrangler login`).
 

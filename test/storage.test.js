@@ -101,3 +101,32 @@ test('a paused Supabase project gives a clear message after retries; a project t
   assert.equal(await createStorage({ dataDir: dir, env, fetchImpl: wakesUp, restoreAttempts: 4, retryDelayMs: 0 }).restoreDb(), true);
   assert.equal(fs.readFileSync(path.join(dir, 'ankur.db'), 'utf8'), 'db-bytes');
 });
+
+test('the health check reads the snapshot, and reports a missing or unreachable one', async () => {
+  assert.equal(await createStorage({ dataDir: tmp(), env: {} }).check(), 'off');
+
+  const sb = fakeSupabase();
+  sb.objects.set('db/ankur.db', Buffer.from('db'));
+  let calls = 0;
+  const s = createStorage({ dataDir: tmp(), env, fetchImpl: (...a) => { calls++; return sb.fetchImpl(...a); } });
+  assert.equal(await s.check(), 'ok');
+  assert.equal(await s.check(), 'ok');
+  assert.equal(calls, 1); // the second answer is reused
+
+  await assert.rejects(createStorage({ dataDir: tmp(), env, fetchImpl: fakeSupabase().fetchImpl }).check(), /missing/);
+  await assert.rejects(createStorage({ dataDir: tmp(), env, fetchImpl: fakeSupabase({ failWith: 540 }).fetchImpl }).check(), /540/);
+});
+
+test('GET /api/health answers without signing in, and hides error details', async () => {
+  const { createApp } = require('../server');
+  const get = async (storage) => {
+    const app = createApp({ dataDir: tmp(), storage });
+    const server = app.listen(0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/api/health`);
+      return [res.status, await res.json()];
+    } finally { server.close(); app.locals.db.close(); }
+  };
+  assert.deepEqual(await get({ check: async () => 'ok' }), [200, { ok: true, storage: 'ok' }]);
+  assert.deepEqual(await get({ check: async () => { throw new Error('secret detail'); } }), [503, { ok: false, storage: 'error' }]);
+});
