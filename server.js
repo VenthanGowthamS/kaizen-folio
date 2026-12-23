@@ -231,6 +231,16 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     );
     next();
   });
+  // Public health check, called by .github/workflows/supabase-keepalive.yml. Says only whether storage works; details go to the log.
+  app.get('/api/health', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      res.json({ ok: true, storage: await storage.check() });
+    } catch (err) {
+      console.error('Health check failed:', err.message);
+      res.status(503).json({ ok: false, storage: 'error' });
+    }
+  });
   app.use(express.json({ limit: '200kb' }));
 
   // ---- sessions

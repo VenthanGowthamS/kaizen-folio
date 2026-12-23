@@ -1,11 +1,11 @@
 # Supabase's free tier pauses a project after about a week with no activity, and a paused project
 # stops Kaizen Folio from booting (it restores its database from Supabase Storage on every start).
-# This job touches the project every 3 days so it never goes idle, and FAILS (GitHub emails you)
-# if the project is paused or the database snapshot is missing.
+# Every 3 days this job calls the app's /api/health, which reads the database snapshot from Supabase.
+# It FAILS (GitHub emails you) if the app is down, Supabase is paused or the snapshot is missing.
 #
-# One-time setup: GitHub repo -> Settings -> Secrets and variables -> Actions -> add
-#   SUPABASE_URL          e.g. https://abcdefgh.supabase.co   (same value as on Render)
-#   SUPABASE_SERVICE_KEY  (same value as on Render)
+# No secrets needed: the Supabase service key stays on Render only.
+# Running your own copy? Add a repository variable APP_URL (Settings -> Secrets and variables ->
+# Actions -> Variables) with your app's address.
 # Note: GitHub switches off scheduled workflows in a repo with no activity for 60 days;
 # any push or a manual "Run workflow" turns it back on.
 name: Supabase keep-alive
@@ -20,27 +20,17 @@ permissions: {}
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     env:
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-      SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+      APP_URL: ${{ vars.APP_URL || 'https://kaizen-folio.onrender.com' }}
     steps:
-      - name: Check secrets are set
+      - name: Check the app can read its database snapshot from Supabase
         run: |
-          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_KEY" ]; then
-            echo "::error::Add SUPABASE_URL and SUPABASE_SERVICE_KEY as repository secrets."
+          # Render's free tier sleeps, so the first request can take a minute: allow for that and retry.
+          body=$(curl -sS --fail --retry 4 --retry-delay 20 --retry-all-errors --max-time 90 "${APP_URL%/}/api/health") || {
+            echo "::error::The app is down or cannot read from Supabase. Check that the Supabase project is not paused, then the Render logs."
             exit 1
-          fi
-
-      - name: Ping the database API (best effort)
-        run: |
-          curl -sS -o /dev/null -w "REST API: HTTP %{http_code}\n" --max-time 30 \
-            -H "apikey: $SUPABASE_SERVICE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
-            "${SUPABASE_URL%/}/rest/v1/" || true
-
-      - name: Check the database snapshot can be downloaded (fails if paused)
-        run: |
-          curl -sS --fail --retry 3 --retry-delay 10 --max-time 60 -o /dev/null \
-            -w "Storage snapshot: HTTP %{http_code}, %{size_download} bytes\n" \
-            -H "apikey: $SUPABASE_SERVICE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
-            "${SUPABASE_URL%/}/storage/v1/object/${SUPABASE_BUCKET:-kaizen-folio}/db/ankur.db"
+          }
+          echo "$body"
+          # "off" would mean the app is running without Supabase, so nothing was kept alive.
+          echo "$body" | grep -q '"storage":"ok"' || { echo "::error::The app is not connected to Supabase."; exit 1; }

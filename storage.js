@@ -10,6 +10,7 @@ const path = require('path');
 // Without SUPABASE_URL and SUPABASE_SERVICE_KEY every method is a no-op, so local use and tests are unchanged.
 
 const SNAPSHOT_DELAY_MS = 10_000;
+const CHECK_REUSE_MS = 5 * 60_000;
 
 function createStorage({ dataDir, env = process.env, fetchImpl = globalThis.fetch, restoreAttempts = 4, retryDelayMs = 3000 } = {}) {
   const base = (env.SUPABASE_URL || '').replace(/\/+$/, '');
@@ -86,6 +87,21 @@ function createStorage({ dataDir, env = process.env, fetchImpl = globalThis.fetc
     return true;
   }
 
+  // Used by GET /api/health: really read the snapshot from Supabase, which also counts as activity so the project is not paused.
+  // The result is reused for a few minutes, because the endpoint is public and must not become a way to hammer Supabase.
+  let lastCheck = null;
+  function check() {
+    if (!enabled) return Promise.resolve('off');
+    if (!lastCheck || Date.now() - lastCheck.at > CHECK_REUSE_MS) {
+      const result = download('db/ankur.db').then((data) => {
+        if (!data) throw new Error('The database snapshot is missing from storage');
+        return 'ok';
+      });
+      lastCheck = { at: Date.now(), result };
+    }
+    return lastCheck.result;
+  }
+
   let timer = null;
   let running = null;
   let again = false;
@@ -124,7 +140,7 @@ function createStorage({ dataDir, env = process.env, fetchImpl = globalThis.fetc
     if (pending) await snapshot(db);
   }
 
-  return { enabled, put, ensureLocal, ensureLocalAll, remove, restoreDb, snapshot, scheduleSnapshot, flush };
+  return { enabled, put, ensureLocal, ensureLocalAll, remove, restoreDb, check, snapshot, scheduleSnapshot, flush };
 }
 
 module.exports = { createStorage };
