@@ -2,6 +2,28 @@
 
 Goal: families keep their portfolio in a place **they** own, so we do not host or control their children's data.
 
+## The model: words and a map here, files in your storage
+
+Each photo or file is one row in `media`. It is either held by the app (`file` is set) or linked (`file` is empty and `ref` says where it is):
+
+```json
+{ "kind": "s3", "store": "s3.eu-west-1.amazonaws.com/our-bucket", "id": "pics/2024/IMG_1.jpg" }
+```
+
+- `store` names the storage and never contains a key. Connecting the same storage on another device gives the same name, which is how every file is found again.
+- The browser reads linked files directly from the storage. Small previews are cached on the device. The server never sees the file or the key.
+- Files added from a phone or computer are first written to the storage as `photo-<date>-<random>-<name>`, then linked.
+- **Move to my storage** copies files the app still holds, checks the storage lists each one at the right size, and only then drops the app's copy.
+- Deleting a moment removes the link, not the file.
+- `kaizen-backup.json` holds a stamp of the last save. If it is not this device's stamp, the app asks before saving over it, so a fresh install or a second phone cannot wipe a good backup.
+
+**Limits to know about**
+- A linked photo is visible only on devices where that storage is connected. Relatives and a child's own login see "Kept in …" instead.
+- Two devices do not merge. The second one is asked to bring back the newer copy or replace it.
+- Links follow a file's path (S3, Azure, folder), so renaming or moving a file breaks its link. Google Drive links survive renames.
+- HEIC photos show in Safari; other browsers offer a download.
+- The backup contains your sign-in (hashed). If you forget the password, `kaizen-folio.json` and `portfolio.html` in your storage are still readable without it.
+
 ## Where this stands
 
 | Step | What | Status |
@@ -25,7 +47,8 @@ Goal: families keep their portfolio in a place **they** own, so we do not host o
 1. Google Cloud Console: create a project and enable the **Google Drive API**.
 2. OAuth consent screen: type External, add the `.../auth/drive.file` scope. While in "Testing", add each family's Google address as a test user (limit 100, and Google shows an "unverified app" notice). Publish to production when ready; `drive.file` is a non-sensitive scope, but check Google's current rules at that point.
 3. Credentials: create an **OAuth client ID**, type Web application. Authorized JavaScript origins: `https://kaizen-folio.onrender.com`, `https://www.kaizenfolio.com`, `https://kaizenfolio.com`.
-4. Copy the Client ID (it is public, not a secret) into the Render environment variable `GOOGLE_CLIENT_ID` and redeploy.
+4. For picking files that are already in Drive, also enable the **Google Picker API** and create an **API key**, restricted to your site's addresses and to the Picker API. Set `GOOGLE_API_KEY` to it and `GOOGLE_APP_ID` to the project **number**. Without these two, Drive still works for saving and backup, but only files the app saved itself can be chosen.
+5. Copy the Client ID (it is public, not a secret) into the Render environment variable `GOOGLE_CLIENT_ID` and redeploy.
 
 Until `GOOGLE_CLIENT_ID` is set, Settings shows "Google Drive is not switched on yet".
 
@@ -51,17 +74,17 @@ Until `GOOGLE_CLIENT_ID` is set, Settings shows "Google Drive is not switched on
 Everything talks straight from the browser to the owner's storage. The page's Content-Security-Policy only allows `*.amazonaws.com`, `*.r2.cloudflarestorage.com`, `*.backblazeb2.com`, `*.wasabisys.com` and `*.blob.core.windows.net` (plus Google), so a self-hosted MinIO is not supported yet.
 
 **S3-compatible bucket** (AWS S3, Cloudflare R2, Backblaze B2, Wasabi)
-1. Make a bucket and an access key that can only reach that bucket (list, get, put).
+1. Make a bucket and an access key that can only reach that bucket (list, get, put; and delete if you want *Remove my data* to work there).
 2. Allow this website in the bucket's CORS settings. Example:
    ```json
-   [{ "AllowedOrigins": ["https://kaizen-folio.onrender.com"], "AllowedMethods": ["GET", "PUT"],
+   [{ "AllowedOrigins": ["https://kaizen-folio.onrender.com"], "AllowedMethods": ["GET", "PUT", "DELETE"],
       "AllowedHeaders": ["*"], "ExposeHeaders": [], "MaxAgeSeconds": 3600 }]
    ```
 3. In Settings, Connect storage, S3-compatible bucket: address, region (R2 uses `auto`), bucket, access key, secret key. Requests are signed in the browser (AWS Signature V4, checked against the AWS documentation example in `test/providers.test.js`). The key is kept in this browser only and removed when the storage is forgotten.
 
 **Azure Blob**
-1. Create a container, enable CORS for Blob service (allowed origin = this site; methods GET, PUT; headers `*`).
-2. Container, Shared access tokens: permissions Read, Add, Create, Write, List and an expiry far enough ahead. Copy the Blob SAS URL and paste it. Revoking or letting it expire stops access.
+1. Create a container, enable CORS for Blob service (allowed origin = this site; methods GET, PUT, DELETE; headers `*`).
+2. Container, Shared access tokens: permissions Read, Add, Create, Write, List (and Delete, optional) and an expiry far enough ahead. Copy the Blob SAS URL and paste it. Revoking or letting it expire stops access.
 
 **Folder or external drive** (desktop Chrome or Edge only)
 Choose a folder; a "Kaizen Folio" folder is made inside. The folder handle lives in this browser's IndexedDB. After a restart the browser asks for permission again, which shows as the "Tap to save" chip. iPhone and iPad browsers cannot pick folders.

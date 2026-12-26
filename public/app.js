@@ -87,6 +87,10 @@ const Mode = {
   },
   async set(mode) {
     let r;
+    // On the very first visit the service worker needs a moment before it can answer.
+    if ('serviceWorker' in navigator && !navigator.serviceWorker.controller) {
+      await Promise.race([new Promise((ok) => navigator.serviceWorker.addEventListener('controllerchange', ok, { once: true })), new Promise((ok) => setTimeout(ok, 12000))]);
+    }
     try { r = await fetch('/__engine/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) }); } catch { /* handled below */ }
     if (!r || !r.ok || !(r.headers.get('content-type') || '').includes('json')) throw new Error('This browser is still getting ready for private mode. Reload the page once and try again.');
     return mode;
@@ -94,13 +98,17 @@ const Mode = {
 };
 async function switchMode(to) {
   const msg = to === 'local'
-    ? 'Private mode keeps a separate portfolio that lives only in this browser, and nothing is sent to our server. It starts empty. What you have on the hosted version is not changed or copied. Photos stay on this device, so save a copy to your own Drive under Family → Your own storage.'
+    ? 'This starts a separate portfolio that belongs only to you. Nothing is sent to our server. It starts empty, and anything on the hosted version is not changed or copied.'
     : 'Go back to the hosted version? Your private portfolio stays on this device and you can return to it any time.';
   if (!(await confirmBox(msg, to === 'local' ? 'Use private mode' : 'Use hosted'))) return;
-  try { await Mode.set(to); state.mode = to; state.user = null; state.children = []; boot(); } catch (ex) { toast(ex.message); }
+  await enterMode(to);
+}
+async function enterMode(to) {
+  try { await Mode.set(to); state.mode = to; state.user = null; state.children = []; await boot(); } catch (ex) { toast(ex.message); }
 }
 
 function toast(msg) {
+  document.querySelectorAll('.toast').forEach((x) => x.remove());
   const t = h('div', { class: 'toast', role: 'status' }, msg);
   document.body.append(t);
   setTimeout(() => t.remove(), 3200);
@@ -150,7 +158,7 @@ function confirmBox(message, okLabel = 'Delete') {
 }
 
 /* fields: [{name,label,type,options,required,accept,hint}] — type: text|textarea|date|select|checkbox|files|password|email|number|datalist */
-function openForm({ title, fields, values = {}, submitLabel = 'Save', extra, onSubmit, onDelete }) {
+function openForm({ title, fields, values = {}, submitLabel = 'Save', extra, onSubmit, onDelete, onCancel }) {
   const err = h('div', { class: 'error', role: 'alert' });
   const inputs = {};
   const body = fields.map((f) => {
@@ -193,14 +201,15 @@ function openForm({ title, fields, values = {}, submitLabel = 'Save', extra, onS
         else out.values[f.name] = f.type === 'checkbox' ? el.checked : f.type === 'multi' ? el.getValue() : el.value;
       }
       save.disabled = true; save.textContent = 'Saving…';
-      try { await onSubmit(out); closeModal(); }
+      const mine = form.closest('.modal-wrap');
+      try { await onSubmit(out); mine?.remove(); }
       catch (ex) { err.textContent = ex.message; save.disabled = false; save.textContent = submitLabel; }
     },
   },
   body, extra, err,
   h('div', { class: 'actions' },
     onDelete && h('button', { class: 'btn danger left', type: 'button', onclick: async () => { if (await confirmBox('This can’t be undone.')) { try { await onDelete(); } catch (ex) { toast(ex.message); } } } }, 'Delete'),
-    h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'Cancel'),
+    h('button', { class: 'btn', type: 'button', onclick: () => { closeModal(); if (onCancel) onCancel(); } }, 'Cancel'),
     save));
   modal([h('h2', null, title), form]);
 }
@@ -221,8 +230,9 @@ async function boot() {
     state.user = me.user;
     state.children = await api('GET', '/api/children');
     if (!state.children.find((c) => c.id === state.childId)) state.childId = state.children[0]?.id ?? null;
-    if (!isParent() && ['dashboard', 'goals'].includes(state.view)) state.view = 'portfolio';
+    if (!isParent() && ['dashboard', 'goals', 'add'].includes(state.view)) state.view = 'portfolio';
     if (isKid()) state.view = 'portfolio';
+    if (state.mode === 'local' && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); // ask the browser not to clear it when space is low
     renderShell();
   } catch (ex) {
     clearTimeout(slow);
@@ -257,10 +267,10 @@ function welcomeSection() {
 
     h('h3', null, 'Get started in four steps'),
     h('ol', { class: 'w-steps' },
-      step(1, 'Create the parent account', 'The first person to open a fresh Kaizen Folio sets it up: your name, a password and your child’s name. Everyone else is invited, so strangers can’t sign up.'),
-      step(2, 'Add a moment', 'Tap + Add moment. Pick the area (art, speech, exam, swimming…), give it a title and date, then attach a photo, a voice recording, a video or a certificate PDF. Add the score or result, and one small next step.'),
-      step(3, 'Follow the journey', 'The Portfolio tab is the timeline. The Dashboard shows upcoming contests and exams, the exam ladder and the next small steps to tick off. The Goals tab maps the school path to university.'),
-      step(4, 'Invite family and the child', 'Family → Invite. Grandparents get a view-only login and can leave short cheers. The child gets their own simple login with a friendly Buddy.')),
+      step(1, 'Start your portfolio', 'Tap Start my portfolio and enter your child’s name. There is no sign-up, and nothing goes to our server.'),
+      step(2, 'Connect your storage', 'Google Drive, Amazon S3 or a similar bucket, Azure, or a folder on your computer. Your photos live there. The app only remembers where each one is.'),
+      step(3, 'Add photos you already have', 'Pick from your phone, your computer or your storage. They are sorted by the day they were taken, ready to name.'),
+      step(4, 'Change phones any time', 'Connect the same storage on the new device and tap Bring my portfolio back.')),
 
     h('h3', null, 'Who can do what'),
     h('div', { class: 'w-tiles' },
@@ -276,7 +286,7 @@ function welcomeSection() {
 
     h('div', { class: 'note w-privacy' },
       h('strong', null, '🔒 Private by design. '),
-      'Sign-in only. Photos and recordings are shown only to signed-in family, pages are hidden from search engines, and you can download or delete your family’s data whenever you like.'));
+      'You own the photos and the storage they are in. You can download or remove your data whenever you like, and the code is free and open source (MIT).'));
 }
 
 function renderAuth(needsSetup) {
@@ -329,9 +339,9 @@ function renderAuth(needsSetup) {
 
     // Sign in / Create account, both always one tap away for grown-ups.
     const swap = !kid && h('p', { class: 'swap' }, creating ? 'Already have an account? ' : 'New here? ',
-      h('button', { type: 'button', class: 'link', onclick: () => { creating = !creating; draw(); } }, creating ? 'Sign in' : 'Create account'));
+      h('button', { type: 'button', class: 'link', onclick: () => { if (!needsSetup) return enterMode('local'); creating = !creating; draw(); } }, !needsSetup ? 'Start your own portfolio' : creating ? 'Sign in' : 'Create account'));
 
-    const tag = setup ? 'First time here — set up the parent account.'
+    const tag = setup ? (state.mode === 'local' ? 'Your own portfolio. Remember the name and password: you will need them again on a new device.' : 'First time here — set up the parent account.')
       : invitedOnly ? 'Kaizen Folio is private.'
       : kid ? 'Type your name and your secret word to see your journey.' : 'Small steps, every day — a private place where our children’s journey grows.';
     const invitedNote = h('div', { class: 'note' },
@@ -345,10 +355,13 @@ function renderAuth(needsSetup) {
       invitedOnly ? invitedNote : form,
       swap,
       setup && state.mode === 'local' && h('p', { class: 'swap small' }, 'Used Kaizen Folio before? ',
-        h('button', { type: 'button', class: 'link', onclick: async () => { const kit = await getVaultKit(); if (kit) addStorage(kit, { restoreAfter: true }); } }, '☁️ Restore from my backup')),
-      !kid && h('p', { class: 'swap small' }, state.mode === 'local'
-        ? ['🔒 Private mode: your data stays in this browser. ', h('button', { type: 'button', class: 'link', onclick: () => switchMode('hosted') }, 'Use the hosted version')]
-        : h('button', { type: 'button', class: 'link', onclick: () => switchMode('local') }, '🔒 Keep my data only on this device'))),
+        h('button', { type: 'button', class: 'link', onclick: async () => { const kit = await getVaultKit(); if (kit) addStorage(kit, { restoreAfter: true }).catch((ex) => toast(ex.message)); } }, 'Bring my portfolio back')),
+      !kid && state.mode === 'local' && h('p', { class: 'swap small' }, h('button', { type: 'button', class: 'link', onclick: () => switchMode('hosted') }, 'Sign in to a hosted family instead'))),
+    !kid && state.mode !== 'local' && h('section', { class: 'card start' },
+      h('h2', null, 'Make your own, free'),
+      h('p', null, 'Build your child’s portfolio from photos you already have. They stay in your Google Drive, your bucket or your computer. We never hold them.'),
+      h('button', { class: 'btn primary block', type: 'button', onclick: async (e) => { const b = e.currentTarget; b.disabled = true; b.textContent = 'Getting ready…'; await enterMode('local'); if (b.isConnected) { b.disabled = false; b.textContent = 'Start my portfolio'; } } }, 'Start my portfolio'),
+      h('p', { class: 'small muted' }, 'No sign-up. Used it before? Start here too, then choose “Bring my portfolio back”.')),
     !kid && welcomeSection()));
     form.querySelector('input')?.focus();
   };
@@ -396,7 +409,7 @@ function themeButton() {
     btn.textContent = dark ? '☀️' : '🌙';
     btn.setAttribute('aria-label', dark ? 'Switch to the light theme' : 'Switch to the Midnight theme');
     btn.title = dark ? 'Light theme' : 'Midnight theme';
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#090a0f' : '#4f7f3a');
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#101412' : '#2f6b46');
   };
   btn.addEventListener('click', () => {
     const next = current() === 'midnight' ? 'light' : 'midnight';
@@ -416,24 +429,37 @@ function renderShell() {
   const kids = state.children;
   const tabs = isKid() ? [] : [['portfolio', '🌱', 'Portfolio'], ...(isParent() ? [['dashboard', '📊', 'Dashboard'], ['goals', '🎯', 'Goals']] : []), ['settings', '⚙️', isParent() ? 'Family' : 'Account']];
   const main = h('main', { id: 'main' });
-  const nav = h('nav', { class: 'nav', 'aria-label': 'Sections' }, tabs.map(([id, ic, label]) =>
-    h('button', { 'aria-current': state.view === id ? 'page' : null, onclick: () => { state.view = id; renderShell(); } }, h('span', { class: 'ic' }, ic), label)));
+  const go = (id) => () => { state.view = id; renderShell(); window.scrollTo(0, 0); };
+  const navBtn = ([id, ic, label]) => h('button', { 'aria-current': state.view === id ? 'page' : null, onclick: go(id) }, h('span', { class: 'ic' }, ic), label);
+  // "Add" sits in the middle of the phone bar, under the thumb, and at the top of the desktop side bar.
+  const add = isParent() && h('button', { class: 'nav-add', 'aria-current': state.view === 'add' ? 'page' : null, onclick: () => addMenu(child()) }, h('span', { class: 'ic' }, '＋'), 'Add');
+  const half = Math.ceil(tabs.length / 2);
+  const nav = h('nav', { class: 'nav', 'aria-label': 'Sections' }, tabs.slice(0, half).map(navBtn), add, tabs.slice(half).map(navBtn));
   const switcher = kids.length > 1 && h('label', { class: 'child-switch' }, h('span', { class: 'sr' }, 'Child'),
     h('select', { onchange: (e) => { state.childId = Number(e.target.value); renderShell(); } },
       kids.map((c) => h('option', { value: c.id, selected: c.id === state.childId }, c.nickname || c.name))));
   const bye = isKid() && h('button', { class: 'btn small', onclick: async () => {
     if (state.previewKid) { state.previewKid = false; state.view = 'settings'; return renderShell(); }
     await api('POST', '/api/logout'); state.user = null; state.buddy = null; boot();
-  } }, state.previewKid ? '← Back to parent view' : 'Bye 👋');
+  } }, state.previewKid ? '← Parent view' : 'Bye 👋');
   root().replaceChildren(h('div', { class: `shell${isKid() ? ' kid' : ''}` },
     h('header', { class: 'topbar' }, h('div', { class: 'brand' }, isKid() ? h('span', { class: 'brand-ic' }, buddyAvatar()) : sproutSvg(), 'Kaizen Folio'), h('div', { class: 'spacer' }), switcher, themeButton(), bye),
     tabs.length ? nav : null, main));
   if (isKid() && child()) mountBuddy(child());
   if (state.view === 'book' && isKid()) state.view = 'portfolio';
-  const views = { portfolio: viewPortfolio, dashboard: viewDashboard, goals: viewGoals, settings: viewSettings, book: viewBook };
+  const views = { add: viewAdd, portfolio: viewPortfolio, dashboard: viewDashboard, goals: viewGoals, settings: viewSettings, book: viewBook };
   views[state.view](main).catch((ex) => main.replaceChildren(h('div', { class: 'empty' }, ex.message)));
 }
 const refresh = () => renderShell();
+
+function addMenu(c) {
+  if (!c) return;
+  const opt = (icon, title, note, fn) => h('button', { class: 'source', type: 'button', onclick: () => { closeModal(); fn(); } }, h('span', { class: 'source-ic', 'aria-hidden': 'true' }, icon), h('span', null, h('strong', null, title), h('span', { class: 'small muted' }, note)));
+  modal([h('h2', null, 'What would you like to add?'), h('div', { class: 'sources one' },
+    opt('🖼️', 'Photos and files', 'Many at once, from your device or your own storage', () => { state.view = 'add'; renderShell(); }),
+    opt('✏️', 'One moment', 'Write it up with a result, a score or a next step', () => entryForm(c))),
+  h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'Cancel'))]);
+}
 function setFilter(group, cat) { state.group = group; state.filter = cat; refresh(); }
 
 /* ---------- portfolio ---------- */
@@ -449,7 +475,7 @@ async function viewPortfolio(main) {
 
   const pdfBtn = !isKid() && entries.length > 0 && h('button', { class: 'btn big-cta', title: 'Make a PDF portfolio', onclick: () => { state.view = 'book'; renderShell(); } }, '📄 PDF portfolio ', h('span', { class: 'arrow' }, '→'));
   const mainCta = isParent()
-    ? h('button', { class: 'btn primary big-cta', onclick: () => entryForm(c) }, '＋ Add moment')
+    ? h('button', { class: 'btn primary big-cta', onclick: () => addMenu(c) }, '＋ Add')
     : isKid() && entries.length > 0 && h('button', { class: 'btn primary big-cta', onclick: () => document.getElementById('journey')?.scrollIntoView({ behavior: 'smooth' }) }, '✨ See my moments ', h('span', { class: 'arrow' }, '↓'));
   const hero = h('section', { class: 'hero' },
     sproutSvg('sprout'),
@@ -484,8 +510,8 @@ async function viewPortfolio(main) {
   let timeline;
   if (!shown.length) {
     timeline = h('div', { class: 'empty' }, h('span', { class: 'big' }, '🌱'),
-      entries.length ? 'Nothing here yet for this area.' : isParent() ? 'Plant the first moment — a painting, a speech, a certificate.' : 'Nothing has been added yet.',
-      !entries.length && isParent() && h('p', null, h('button', { class: 'btn', onclick: () => loadSamples(c) }, '✨ Or load sample moments to try the app')));
+      entries.length ? 'Nothing here yet for this area.' : isParent() ? 'Start with photos you already have. They are sorted into moments for you.' : 'Nothing has been added yet.',
+      !entries.length && isParent() && h('p', { class: 'row center' }, h('button', { class: 'btn primary', onclick: () => { state.view = 'add'; renderShell(); } }, 'Add photos'), state.mode === 'local' ? h('button', { class: 'btn', onclick: async () => { const kit = await getVaultKit(); if (kit) addStorage(kit); } }, 'Connect my storage') : h('button', { class: 'btn', onclick: () => loadSamples(c) }, '✨ Or load sample moments to try the app')));
   } else {
     timeline = h('div', { class: 'timeline' });
     let lastMonth = '';
@@ -590,6 +616,7 @@ function cheerForm(e, who, swap) {
 }
 
 function mediaItem(m) {
+  if (m.ref) return linkedMedia(m);
   const src = `/media/${m.id}`;
   if (m.mime.startsWith('image/')) {
     const img = h('img', { src, alt: m.original || 'Photo', loading: 'lazy', onclick: () => lightbox(src, m.original) });
@@ -609,12 +636,25 @@ function lightbox(src, alt) {
 
 function entryForm(c, entry) {
   const editing = !!entry;
+  const stores = window.Vault ? window.Vault.makeStore(localStorage) : null;
+  const active = stores && stores.active();
+  const homes = active && [active, ...stores.list().filter((s) => s.id !== active.id)].map((s) => [s.id, `${s.label} (your storage)`]).concat([['', state.mode === 'local' ? 'This browser only' : 'The app’s server']]);
+  // Files go to the family's storage first; the moment then only holds the link.
+  const attach = async (fd, files, values) => {
+    const ready = files.map(Files.withType);
+    const kit = values.home && ready.length ? await getVaultKit() : null;
+    const home = kit && kit.store.list().find((s) => s.id === values.home);
+    if (!home) { ready.forEach((f) => fd.append('files', f)); return; }
+    const links = [];
+    for (const f of ready) links.push(await Files.store(kit, home, f, values.date));
+    fd.set('links', JSON.stringify(links));
+  };
   const existing = editing && entry.media.length && h('div', { class: 'field' },
     h('span', { class: 'muted small' }, 'Attached'),
     h('div', { class: 'existing-media' }, entry.media.map((m) => {
       const chip = h('span', { class: 'em' }, m.original || 'file',
         h('button', { class: 'btn small ghost', type: 'button', 'aria-label': `Remove ${m.original || 'file'}`, onclick: async () => {
-          if (!(await confirmBox('Remove this file from the moment?', 'Remove'))) return;
+          if (!(await confirmBox('Remove this file from the moment? A file kept in your own storage stays there.', 'Remove'))) return;
           await api('DELETE', `/api/media/${m.id}`); chip.remove(); refresh();
         } }, '✕'));
       return chip;
@@ -636,19 +676,20 @@ function entryForm(c, entry) {
       { name: 'result', label: 'Result — medal, rank, belt, badge', max: 120, hint: 'e.g. Gold medal · Zonal rank 9 · Honourable mention · Yellow belt' },
       { name: 'role', label: 'Role — if she led or organised it', max: 60, list: 'role-names', hint: 'e.g. Team captain, Class monitor, Club leader, MUN delegate — leave blank if she just took part' },
       { name: 'authorship', label: 'Who made this?', type: 'select', options: [['', '— not stated —'], ...AUTHORSHIP.map(([k, e, l]) => [k, `${e} ${l}`])], hint: 'Honest records matter later: say if it was their own work, made with help, or AI-assisted.' },
-      { name: 'files', label: editing ? 'Add more photos, recordings or PDFs' : 'Photos, recordings, videos or PDFs', type: 'files', hint: 'Up to 8 files, 80 MB each.' },
-    ],
+      { name: 'files', label: editing ? 'Add more photos, recordings or PDFs' : 'Photos, recordings, videos or PDFs', type: 'files', hint: 'Up to 8 files, 80 MB each. To add many, use Add → Photos and files.' },
+      homes && { name: 'home', label: 'Keep the files in', type: 'select', options: homes, default: homes[0][0], required: true },
+    ].filter(Boolean),
     extra: [h('datalist', { id: 'olympiad-names' }, OLYMPIADS.map((o) => h('option', { value: o }))),
       h('datalist', { id: 'role-names' }, ROLES.map((r) => h('option', { value: r }))), existing],
     onSubmit: async ({ values, files }) => {
       let saved;
       if (editing) {
         saved = await api('PUT', `/api/entries/${entry.id}`, { title: values.title, category: values.category, date: values.date, notes: values.notes, level: values.level, result: values.result, subject: values.subject, score: values.score, role: values.role, authorship: values.authorship, qualities: values.qualities, next_step: values.next_step });
-        if (files.length) { const fd = new FormData(); files.forEach((f) => fd.append('files', f)); await api('POST', `/api/entries/${entry.id}/media`, fd); }
+        if (files.length) { const fd = new FormData(); await attach(fd, files, values); await api('POST', `/api/entries/${entry.id}/media`, fd); }
       } else {
         const fd = new FormData();
         ['title', 'category', 'date', 'notes', 'level', 'result', 'subject', 'score', 'role', 'authorship', 'qualities', 'next_step'].forEach((k) => fd.set(k, values[k]));
-        files.forEach((f) => fd.append('files', f));
+        await attach(fd, files, values);
         saved = await api('POST', `/api/children/${c.id}/entries`, fd);
       }
       refresh();
@@ -819,7 +860,7 @@ function bookPages(c, entries, ladder, activities, opts, goals = []) {
               qualityList(e).length > 0 && h('div', { class: 'b-badges' }, qualityList(e).map(([, i, l]) => h('span', null, `${i} ${l}`))),
               (e.kid_words || e.kid_feeling) && h('p', { class: 'b-words' }, '“', [feelingOf(e.kid_feeling)?.slice(1).join(' '), e.kid_words].filter(Boolean).join(' — '), '”'),
               e.next_step && h('p', { class: 'b-next' }, `🌱 Next: ${e.next_step}${e.next_done ? ' ✓' : ''}`),
-              imgs.length > 0 && h('div', { class: 'b-photos' }, imgs.map((m) => h('img', { src: `/media/${m.id}`, alt: m.original || '' }))),
+              imgs.length > 0 && h('div', { class: 'b-photos' }, imgs.map((m) => (m.ref ? linkedPhoto(m) : h('img', { src: `/media/${m.id}`, alt: m.original || '' })))),
               extras > 0 && h('div', { class: 'b-more' }, `+ ${extras} recording${extras > 1 ? 's' : ''} or document${extras > 1 ? 's' : ''} kept in Kaizen Folio`)));
         })))));
   }
@@ -1382,17 +1423,21 @@ function ladderForm(c, step, all) {
 /* ---------- your own storage (Google Drive) ---------- */
 let vaultKit = null;
 // One shared Drive connection for the whole page: the Google token lives in memory only.
+let vaultConfig = null;
 async function getVaultKit() {
   const V = window.Vault;
   if (!V) return null;
-  let clientId = '';
-  try {
-    clientId = (await api('GET', '/api/vault-config')).googleClientId || '';
-    try { localStorage.setItem('kaizen.gclient', clientId); } catch { /* fine */ }
-  } catch { try { clientId = localStorage.getItem('kaizen.gclient') || ''; } catch { /* offline and never seen */ } }
+  // Asked once per visit: every linked picture comes through here.
+  if (!vaultConfig) {
+    try {
+      vaultConfig = await api('GET', '/api/vault-config');
+      try { localStorage.setItem('kaizen.gconfig', JSON.stringify(vaultConfig)); } catch { /* fine */ }
+    } catch { try { vaultConfig = JSON.parse(localStorage.getItem('kaizen.gconfig')); } catch { /* offline and never seen */ } vaultConfig = vaultConfig || {}; }
+  }
+  const clientId = vaultConfig.googleClientId || '';
   if (!vaultKit || vaultKit.clientId !== clientId) {
     const auth = V.makeAuth({ clientId });
-    vaultKit = { V, clientId, auth, store: V.makeStore(localStorage),
+    vaultKit = { V, clientId, google: { apiKey: vaultConfig.googleApiKey || '', appId: vaultConfig.googleAppId || '' }, auth, store: V.makeStore(localStorage),
       drive: V.makeDrive({ getToken: () => auth.getToken() }),                       // may open the Google window (after a tap)
       silentDrive: V.makeDrive({ getToken: () => auth.getToken({ interactive: false }) }) }; // never opens anything
     const P = window.Providers;
@@ -1406,13 +1451,14 @@ async function getVaultKit() {
 // Private mode keeps the only copy in this browser, so changes are backed up to the default storage a little after you stop.
 const AutoSave = {
   timer: null, busy: false, again: false,
+  stop() { clearTimeout(this.timer); this.again = false; this.chip(null); },
   touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.run(false), 20000); },
   chip(kind) {
     let el = document.getElementById('save-chip');
     if (!kind) { el?.remove(); return; }
     if (!el) { el = h('button', { id: 'save-chip', class: 'save-chip', type: 'button', onclick: () => AutoSave.run(true) }); document.body.append(el); }
     el.disabled = kind === 'saving';
-    el.textContent = { saving: '☁️ Saving to your Drive…', needs: '☁️ Tap to save to your Drive', failed: '⚠️ Save failed — tap to retry' }[kind];
+    el.textContent = { saving: '☁️ Saving to your storage…', needs: '☁️ Tap to save to your storage', newer: '⚠️ Changed on another device — tap to sort out', failed: '⚠️ Save failed — tap to retry' }[kind];
   },
   async run(tapped) {
     if (this.busy) { this.again = true; return; }
@@ -1426,8 +1472,9 @@ const AutoSave = {
       this.chip(null);
       if (tapped) toast(`Saved to “${item.label}” (${r.summary})`);
     } catch (ex) {
-      this.chip(ex.code === 'auth' ? 'needs' : 'failed');
-      if (tapped) toast(ex.message || 'Could not save');
+      this.chip(ex.code === 'auth' ? 'needs' : ex.code === 'newer' ? 'newer' : 'failed');
+      if (tapped && ex.code === 'newer') { this.chip(null); await sortOutBackup(kit, item); }
+      else if (tapped) toast(ex.message || 'Could not save');
     } finally { this.busy = false; if (this.again) { this.again = false; this.touch(); } }
   },
 };
@@ -1438,9 +1485,27 @@ async function restoreInto(kit, item) {
   const drv = await kit.open(item, false);
   const folder = item.folderId || await drv.ensureFolder();
   const r = await kit.V.restorePrivate({ drive: drv, folderId: folder });
-  toast(`Restored (${r.photos} photos and files). Sign in with your usual email and password.`);
+  kit.store.update(item.id, { folderId: folder, stamp: r.stamp, lastSavedAt: new Date().toISOString(), lastSummary: 'restored here' });
+  AutoSave.stop();
+  toast('Your portfolio is back. Sign in with your usual name and password.');
   state.user = null; state.children = [];
   await boot();
+}
+
+// The storage holds a portfolio this device did not write. Never overwrite it without asking.
+async function sortOutBackup(kit, item) {
+  const choice = await new Promise((resolve) => {
+    const pick = (v) => () => { closeModal(); resolve(v); };
+    modal([h('h2', null, 'This storage already has a portfolio'),
+      h('p', null, `“${item.label}” holds a portfolio saved from another device or an earlier install. Bringing it back replaces what is in this browser now.`),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn danger left', type: 'button', onclick: pick('replace') }, 'Overwrite it'),
+        h('button', { class: 'btn', type: 'button', onclick: pick(null) }, 'Not now'),
+        h('button', { class: 'btn primary', type: 'button', onclick: pick('restore') }, 'Bring it back'))]);
+  });
+  if (choice === 'restore') { await restoreInto(kit, item); return true; }
+  if (choice === 'replace' && await confirmBox(`The portfolio saved in “${item.label}” will be overwritten by the one in this browser. This can’t be undone.`, 'Overwrite')) await saveNow(kit, item, false, true);
+  return false;
 }
 
 function chooseStorageKind(kit) {
@@ -1449,7 +1514,7 @@ function chooseStorageKind(kit) {
     kit.auth.configured() && ['gdrive', '☁️', 'Google Drive', 'The easiest: sign in with Google.'],
     ['s3', '🪣', 'S3-compatible bucket', 'AWS S3, Cloudflare R2, Backblaze B2 or Wasabi.'],
     ['azure', '🔷', 'Azure Blob', 'A link you create in the Azure portal.'],
-    P && P.supportsFolders() && ['folder', '💾', 'Folder or external drive', 'Desktop Chrome or Edge only.'],
+    P && P.supportsFolders() && ['folder', '📁', 'Folder or external drive', 'Desktop Chrome or Edge only.'],
   ].filter(Boolean);
   return new Promise((resolve) => {
     const pick = (k) => { closeModal(); resolve(k); };
@@ -1461,27 +1526,32 @@ function chooseStorageKind(kit) {
 }
 
 // Connect a place to keep the family's data. With restoreAfter it is the "new device" path: connect, then bring the backup in.
-async function addStorage(kit, { restoreAfter = false } = {}) {
-  const kind = await chooseStorageKind(kit);
-  if (!kind) return;
+// With `ref` it reconnects the storage a photo is in. With `quiet` it only connects (nothing is saved there yet). Resolves to the storage.
+async function addStorage(kit, { restoreAfter = false, kind: wanted = null, ref = null, quiet = false } = {}) {
+  const kind = wanted || (ref && ref.kind) || await chooseStorageKind(kit);
+  if (!kind) return null;
+  if (kind === 'gdrive' && !kit.auth.configured()) throw new Error('Google Drive sign-in is not switched on for this site yet.');
+  if (kind === 'folder' && !window.Providers.supportsFolders()) throw new Error('Folders need Chrome or Edge on a computer.');
+  const cut = ref ? ref.store.indexOf('/') : -1;
+  const was = ref && kind === 's3' ? { endpoint: `https://${ref.store.slice(0, cut)}`, bucket: ref.store.slice(cut + 1), region: (/s3[.-]([a-z]+-[a-z]+-\d)/.exec(ref.store) || [])[1] || 'auto' } : {};
   const { V, store } = kit;
   const P = window.Providers;
   const n = store.list().length;
-  const label = { name: 'label', label: 'Name for this storage', required: true, max: 60, default: restoreAfter ? 'Our family backup' : (n ? `Storage ${n + 1}` : 'Our family storage') };
+  const label = { name: 'label', label: 'Name for this storage', required: true, max: 60, default: restoreAfter ? 'Our family backup' : (n ? `${P.KINDS[kind]} ${n + 1}` : `My ${P.KINDS[kind]}`) };
   const secretHint = 'Use a key that can only reach this one bucket. It stays in this browser and is removed if you forget this storage.';
   const fields = {
-    gdrive: [{ ...label, hint: 'You will sign in with Google next. This app can only see the “Kaizen Folio” folder it creates, nothing else in your Drive.' }],
+    gdrive: [{ ...label, hint: 'You will sign in with Google next. This app only sees the files it saves and the ones you pick, nothing else in your Drive.' }],
     s3: [label,
-      { name: 'endpoint', label: 'Address', required: true, default: 'https://s3.us-east-1.amazonaws.com', hint: 'AWS: https://s3.REGION.amazonaws.com · Cloudflare R2: https://ACCOUNT.r2.cloudflarestorage.com · Backblaze: https://s3.REGION.backblazeb2.com · Wasabi: https://s3.REGION.wasabisys.com' },
-      { name: 'region', label: 'Region', required: true, default: 'us-east-1', hint: 'Cloudflare R2 uses “auto”.' },
-      { name: 'bucket', label: 'Bucket name', required: true },
+      { name: 'endpoint', label: 'Address', required: true, default: was.endpoint || 'https://s3.us-east-1.amazonaws.com', hint: 'AWS: https://s3.REGION.amazonaws.com · Cloudflare R2: https://ACCOUNT.r2.cloudflarestorage.com · Backblaze: https://s3.REGION.backblazeb2.com · Wasabi: https://s3.REGION.wasabisys.com' },
+      { name: 'region', label: 'Region', required: true, default: was.region || 'us-east-1', hint: 'Cloudflare R2 uses “auto”.' },
+      { name: 'bucket', label: 'Bucket name', required: true, default: was.bucket },
       { name: 'accessKeyId', label: 'Access key ID', required: true },
       { name: 'secretAccessKey', label: 'Secret access key', type: 'password', required: true, hint: secretHint }],
-    azure: [label, { name: 'sasUrl', label: 'Container SAS link', type: 'password', required: true, hint: 'In the Azure portal: your container → Shared access tokens → permissions Read, Add, Create, Write, List → copy the “Blob SAS URL”. The link is kept in this browser only.' }],
+    azure: [label, { name: 'sasUrl', label: 'Container SAS link', type: 'password', required: true, hint: 'In the Azure portal: your container → Shared access tokens → permissions Read, Add, Create, Write, List (and Delete, if you want to be able to remove the app’s files) → copy the “Blob SAS URL”. The link is kept in this browser only.' }],
     folder: [{ ...label, hint: 'You will choose the folder next. A “Kaizen Folio” folder is made inside it. Your browser asks again after a restart.' }],
   }[kind];
-  openForm({
-    title: restoreAfter ? 'Restore from…' : 'Connect storage', fields, submitLabel: restoreAfter ? 'Connect and restore' : 'Connect',
+  return new Promise((resolve) => openForm({
+    title: restoreAfter ? 'Bring my portfolio back' : ref ? 'Reconnect this storage' : `Connect ${P.KINDS[kind]}`, fields, onCancel: () => resolve(null), submitLabel: restoreAfter ? 'Connect and restore' : 'Connect',
     onSubmit: async ({ values }) => {
       let handle = null;
       if (kind === 'folder') handle = await window.showDirectoryPicker({ mode: 'readwrite' }).catch(() => { throw new Error('No folder was chosen.'); });
@@ -1492,27 +1562,73 @@ async function addStorage(kit, { restoreAfter = false } = {}) {
       if (kind === 'gdrive') { await kit.auth.getToken(); folderId = await kit.drive.ensureFolder(); }
       else if (kind === 'folder') folderId = await P.makeFolder({ handle }).ensureFolder();
       else folderId = await (await P.open({ kind, config }, {})).ensureFolder();
+      const source = P.sourceKey(kind, config, handle && handle.name);
+      if (ref && source !== ref.store) throw new Error(`That is a different place. These photos are in ${ref.store}.`);
       const item = store.add({ kind, label: values.label, folderId, config });
+      store.update(item.id, { source });
       if (handle) await kit.handles.put(item.id, handle);
       if (restoreAfter) {
         try { await restoreInto(kit, item); } catch (ex) { store.remove(item.id); if (handle) kit.handles.del(item.id); throw ex; }
-        return;
+        return resolve(item);
       }
-      await saveNow(kit, item, true);
+      if (quiet) return resolve(item);
+      if (!ref) { try { await saveNow(kit, item, false); } catch (ex) { if (ex.code !== 'newer') throw ex; resolve(item); setTimeout(() => sortOutBackup(kit, item).catch((e) => toast(e.message)), 0); return; } }
       refresh();
+      resolve(item);
     },
-  });
+  }));
 }
 
 // Save to one storage now: everything in private mode, the portfolio (and optionally photos) when hosted.
-async function saveNow(kit, item, withMedia) {
+async function saveNow(kit, item, withMedia, replace = false) {
   const cur = kit.store.list().find((x) => x.id === item.id) || item;
   const drive = await kit.open(cur, false);
   const r = state.mode === 'local'
-    ? await kit.V.backupPrivate({ drive, store: kit.store, item: cur })
+    ? await kit.V.backupPrivate({ drive, store: kit.store, item: cur, replace })
     : await kit.V.saveToDrive({ drive, store: kit.store, item: cur, withMedia });
   toast(`Saved to “${cur.label}” (${r.summary})`);
   return r;
+}
+
+// Leaving, or clearing a shared computer. The family's own storage is only touched when they ask for exactly that.
+function removeSection(kit, active) {
+  const clearDevice = async () => {
+    if (active) {
+      try { await saveNow(kit, active, false); } catch (ex) { toast(`Nothing was removed: the last save failed (${ex.message})`); return; }
+    }
+    const { held } = await heldFiles();
+    const lost = !active ? 'You have no storage connected, so this deletes the only copy of your portfolio. This can’t be undone.' : `Your portfolio is saved in “${active.label}”${held.length ? `, including ${plural(held.length, 'file')} that were only in this browser` : ''}. This browser forgets everything, including the keys to your storage. Connect the same storage later to bring it all back.`;
+    if (!(await confirmBox(lost, 'Remove from this device'))) return;
+    AutoSave.stop();
+    const r = await fetch('/__engine/reset', { method: 'POST' });
+    if (!r.ok) return toast('Could not clear this browser. Try again.');
+    for (const it of kit.store.list()) { if (it.kind === 'folder') await kit.handles.del(it.id); kit.store.remove(it.id); }
+    kit.auth.forget();
+    await Files.clearPreviews();
+    state.user = null; state.children = [];
+    await boot();
+    toast('Removed from this device');
+  };
+  const clearStorage = async () => {
+    try {
+      const drive = await kit.open(active, false);
+      const folder = active.folderId || await drive.ensureFolder();
+      const files = await drive.list(folder);
+      const photos = files.filter((f) => /^(photo|media)-/.test(f.name)).length;
+      if (!files.length) return toast('There is nothing of ours in that storage');
+      const bin = active.kind === 'gdrive' ? 'They go to your Drive bin, where Google keeps them for 30 days.' : 'This can’t be undone.';
+      if (!(await confirmBox(`Delete the “Kaizen Folio” folder contents in “${active.label}”: ${plural(files.length, 'file')}, ${photos} of them photos you added from a device. These may be your only copies. Photos you linked from elsewhere in your storage are not touched. ${bin}`, `Delete ${files.length}`))) return;
+      let n = 0;
+      for (const f of files) { await drive.remove(f.id); n += 1; }
+      kit.store.update(active.id, { stamp: null, lastSavedAt: null, lastSummary: null });
+      AutoSave.stop();
+      toast(`${plural(n, 'file')} deleted from “${active.label}”`); refresh();
+    } catch (ex) { toast(ex.message); }
+  };
+  return [h('div', { class: 'section-head' }, h('h2', null, 'Remove my data')),
+    h('div', { class: 'card stack' },
+      h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 'title' }, 'From this device'), h('div', { class: 'small muted' }, 'Saves to your storage first, then clears this browser. Your files stay in your storage.')), h('button', { class: 'btn danger', onclick: () => clearDevice().catch((ex) => toast(ex.message)) }, 'Remove')),
+      active && h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 'title' }, `From “${active.label}”`), h('div', { class: 'small muted' }, 'Deletes what this app saved there: the map, and photos you added from a device.')), h('button', { class: 'btn danger', onclick: clearStorage }, 'Delete')))];
 }
 
 async function vaultSection() {
@@ -1523,11 +1639,13 @@ async function vaultSection() {
   const local = state.mode === 'local';
   const items = store.list();
   const active = store.active();
-  const icon = { gdrive: '☁️', s3: '🪣', azure: '🔷', folder: '💾' };
+  const icon = STORE_ICON;
+  const { held, linked } = await heldFiles();
+  const heldSize = held.reduce((n, m) => n + m.size, 0);
 
   const save = async (item, withMedia) => {
     toast(withMedia ? 'Saving — keep this page open…' : 'Saving…');
-    try { await saveNow(kit, item, withMedia); refresh(); } catch (ex) { toast(ex.message || 'Could not save'); }
+    try { await saveNow(kit, item, withMedia); refresh(); } catch (ex) { if (ex.code === 'newer') { try { await sortOutBackup(kit, item); } catch (e) { toast(e.message); } } else toast(ex.message || 'Could not save'); }
   };
   const restore = async (item) => {
     if (!(await confirmBox(`Replace what is in this browser with the backup in “${item.label}”?`, 'Restore'))) return;
@@ -1553,11 +1671,22 @@ async function vaultSection() {
 
   return [
     h('div', { class: 'section-head' }, h('h2', null, 'Your own storage'),
-      h('button', { class: 'btn small', onclick: () => addStorage(kit) }, '＋ Connect storage')),
+      h('button', { class: 'btn small', onclick: () => addStorage(kit).catch((ex) => toast(ex.message)) }, '＋ Connect storage')),
     h('p', { class: 'muted small' }, local
-      ? 'Your data lives only in this browser, so connect a place you own. Changes are backed up to the default storage a little after you stop (you may be asked to tap once after reopening the app). You can connect several and switch the default.'
-      : 'Keep a copy of your portfolio in a place you own: Google Drive, an S3-compatible bucket, Azure, or a folder on your computer. You can connect several and pick a default.'),
+      ? 'Photos stay in the storage you connect. The app keeps the words and a map of where each file is, and saves that map to your default storage a little after every change. If you remove the app, connect the same storage and everything comes back.'
+      : 'Photos can stay in the storage you connect, while the app keeps the words and a map of where each file is. People on other devices only see those photos after connecting the same storage there.'),
+    h('div', { class: 'card item' }, h('div', { class: 'main' },
+      h('div', { class: 'title' }, `${linked.length} in your storage · ${held.length} in the app`),
+      h('div', { class: 'small muted' }, held.length ? `${sizeText(heldSize)} of photos and files are still held by the app${local ? ' in this browser' : '’s server'}.` : 'The app holds no photos, only the map.')),
+      active && held.length > 0 && h('button', { class: 'btn', onclick: async (e) => {
+        const btn = e.currentTarget;
+        if (!(await confirmBox(`Move ${plural(held.length, 'file')} (${sizeText(heldSize)}) to “${active.label}”? Each copy is checked before the app lets go of its own.`, 'Move'))) return;
+        btn.disabled = true;
+        try { const n = await moveToStorage(kit, active, held, (d, t) => { btn.textContent = `Moving ${d} of ${t}…`; }); toast(`${plural(n, 'file')} moved to “${active.label}”`); refresh(); }
+        catch (ex) { toast(ex.message); btn.disabled = false; btn.textContent = 'Try again'; }
+      } }, `Move to ${active.label}`)),
     rows.length ? h('div', { class: 'list' }, rows) : h('div', { class: 'card small muted' }, 'Nothing connected yet.'),
+    ...(local ? removeSection(kit, active) : []),
   ];
 }
 
@@ -1578,15 +1707,15 @@ async function viewSettings(main) {
         h('button', { class: 'btn', onclick: () => { state.previewKid = true; state.buddy = null; state.view = 'portfolio'; renderShell(); } }, '👀 Preview kid view')),
       h('div', { class: 'card item' },
         h('div', { class: 'main' }, h('div', { class: 'title' }, 'Download everything'),
-          h('div', { class: 'small muted' }, 'One ZIP with every moment, the original photos and files, and a page that opens offline. Keep a copy somewhere safe — it’s your family’s record.')),
+          h('div', { class: 'small muted' }, 'One ZIP with every moment, the photos and files the app holds, and a page that opens offline. Files in your own storage stay there; the ZIP lists where each one is.')),
         h('a', { class: 'btn', href: '/api/export', download: '' }, '⬇️ Download')));
     parts.push(
       h('div', { class: 'card item' },
-        h('div', { class: 'main' }, h('div', { class: 'title' }, state.mode === 'local' ? '🔒 Private mode is on' : 'Where your data lives'),
+        h('div', { class: 'main' }, h('div', { class: 'title' }, state.mode === 'local' ? 'This portfolio is only yours' : 'Where your data lives'),
           h('div', { class: 'small muted' }, state.mode === 'local'
-            ? 'Your portfolio lives only in this browser. Save a copy to your own Drive below so it can never be lost.'
-            : 'Now: on the hosted server. Private mode keeps a separate portfolio only in this browser.')),
-        h('button', { class: 'btn', onclick: () => switchMode(state.mode === 'local' ? 'hosted' : 'local') }, state.mode === 'local' ? 'Use hosted' : 'Use private mode')));
+            ? 'It runs in this browser and is saved to your own storage. Our server never sees it.'
+            : 'On the hosted server. You can also start a separate portfolio that never touches it.')),
+        h('button', { class: 'btn', onclick: () => switchMode(state.mode === 'local' ? 'hosted' : 'local') }, state.mode === 'local' ? 'Use hosted' : 'Start a private one')));
     parts.push(...await vaultSection());
 
     // Buddy pictures: parents add them, the child chooses one by tapping Buddy.

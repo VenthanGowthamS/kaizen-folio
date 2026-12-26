@@ -80,7 +80,8 @@ function collect(db, catalog) {
   for (const c of children) {
     const folder = `${String(c.id).padStart(2, '0')}-${slug(c.nickname || c.name)}`;
     const entries = db.prepare('SELECT * FROM entries WHERE child_id = ? AND is_sample = 0 ORDER BY date, id').all(c.id).map((e) => {
-      const media = db.prepare('SELECT id, file, original, mime, size FROM media WHERE entry_id = ? ORDER BY id').all(e.id).map((m) => {
+      const media = db.prepare('SELECT id, file, original, mime, size, ref FROM media WHERE entry_id = ? ORDER BY id').all(e.id).map((m) => {
+        if (!m.file) return { original: m.original, mime: m.mime, size: m.size, path: null, stored_in: m.ref ? JSON.parse(m.ref) : null };
         const ext = path.extname(m.file) || path.extname(m.original || '');
         const rel = `media/${folder}/${e.date}-${slug(e.title)}-${m.id}${ext}`;
         files.push({ rel, file: m.file });
@@ -109,7 +110,9 @@ function indexHtml({ data, labels }) {
   const feel = (k) => labels.FEELINGS.find((x) => x[0] === k);
   const kids = data.children.map((c) => {
     const items = [...c.entries].reverse().map((e) => {
-      const pics = e.media.map((m) => (m.mime.startsWith('image/')
+      const pics = e.media.map((m) => (!m.path
+        ? `<span class="file">📎 ${esc(m.original || 'file')}<br><small>Kept in your own storage: ${esc(m.stored_in ? `${m.stored_in.store} › ${m.stored_in.id}` : 'unknown')}</small></span>`
+        : m.mime.startsWith('image/')
         ? `<a href="${esc(m.path)}"><img src="${esc(m.path)}" alt="${esc(m.original)}" loading="lazy"></a>`
         : `<a class="file" href="${esc(m.path)}">📎 ${esc(m.original || 'file')}</a>`)).join('');
       const tags = e.qualities.map(q).filter(Boolean).map(([, i, l]) => `<span class="tag">${i} ${esc(l)}</span>`).join('');
@@ -141,6 +144,8 @@ index.html        Open in any web browser to browse every moment offline.
 kaizen-folio.json Every record (moments, qualities, next steps, the child's own words,
                   family cheers, activities, events, exam ladders, goals) in plain JSON.
 media/            The original photos, recordings, videos and PDFs, named by date and title.
+                  Files you keep in your own storage are not copied here; kaizen-folio.json
+                  lists exactly where each one is ("stored_in").
 
 Sample (demo) moments are not included. Passwords and sign-in data are never exported.
 Keep a copy somewhere safe — this is your family's record.

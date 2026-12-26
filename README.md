@@ -12,6 +12,23 @@ Ask any parent: *where is everything your child has done?* Certificates in a dra
 
 AI can make a polished PDF in a minute, but only from what was saved at the time. **Kaizen Folio is about capture, not generation:** record each moment once, as it happens, with its date and context, and every portfolio, application or "pitch at 15" becomes a view of that record.
 
+## Your photos stay yours
+
+Kaizen Folio keeps the **words and a map**. Your photos, videos and certificates stay in a storage **you** own.
+
+| Where your photos are | How it works | Copied? |
+| --- | --- | --- |
+| 📱 Phone gallery | Pick many at once. They are saved to the storage you connect | Yes, to your storage (a browser cannot keep a lasting link to a phone's gallery) |
+| 📁 Folder or drive on a computer | Chrome or Edge: linked where they are. Any browser: pick files or a whole folder | No, if linked |
+| ☁️ Google Drive | Sign in with Google, pick files (needs the one-time setup in [docs/OWN-STORAGE.md](docs/OWN-STORAGE.md)) | No |
+| 🪣 Amazon S3, Cloudflare R2, Backblaze B2, Wasabi | Address, bucket and a key limited to that bucket | No |
+| 🔷 Azure Blob | A container link you can revoke | No |
+
+- Photos are sorted into moments by the day they were taken (from the camera data, then the file name). You check everything before it is saved, and picking the same folder twice adds only what is new.
+- For every linked file the app stores only which storage it is in and its id: never the file, never your key.
+- The map is saved in your storage too. **Uninstalled, or got a new phone?** Connect the same storage and tap *Bring my portfolio back*.
+- *Family → Remove my data* clears this device, and separately what the app saved in your storage. Photos you linked are never deleted.
+
 ## What it does
 
 ### For the child's journey
@@ -82,7 +99,7 @@ Requires **Node 22.13+** (uses the built-in `node:sqlite` — no database server
 ```bash
 npm install
 npm start      # http://localhost:3000
-npm test       # 26 API tests
+npm test       # everything; add KF_ENGINE=1 to run the API tests against the in-browser engine
 ```
 
 | Env var | Purpose |
@@ -90,6 +107,7 @@ npm test       # 26 API tests
 | `PORT` | Port to listen on (default `3000`) |
 | `TZ` | Your time zone, e.g. `Asia/Singapore`, so "today" is your day, not UTC's |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `SUPABASE_BUCKET` | Optional. Mirror uploads and database snapshots to a **private** Supabase Storage bucket (default `kaizen-folio`) so the app runs on a host with a wiped disk. Unset = local disk only. See *Free hosting* below |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_API_KEY`, `GOOGLE_APP_ID` | Optional. Turn on Google Drive and its file picker. All three are public values. See [docs/OWN-STORAGE.md](docs/OWN-STORAGE.md) |
 | `ANKUR_DATA_DIR` | Where the database and uploads live (default `./data`) |
 | `COOKIE_SECURE=1` | Mark the session cookie `Secure` — **set this behind HTTPS** |
 | `TRUST_PROXY=1` | Trust one reverse proxy hop (correct client IPs behind nginx/Caddy) |
@@ -123,6 +141,10 @@ demo-content.js    Fictional sample family (flagged, removable)
 public/catalog.js  The single source of truth — areas, levels, qualities, school systems,
                    pathway rules — shared by server validation and the browser
 public/app.js      Single-page app, vanilla JS, no build step; DOM built with h(), never innerHTML
+public/add.js      "Add photos": sources, picking, suggested moments, linked pictures
+public/files.js    Links to files in the family's storage, dates, grouping, previews
+public/providers.js, vault.js   S3, Azure, folder and Google Drive clients; backup and restore
+csp.js             The one security policy, used by server.js and the Cloudflare Worker
 public/style.css   Themes (light / Midnight), animations, print styles for the PDF book
 test/              API tests (node --test)
 ```
@@ -133,7 +155,7 @@ To add an area, add one line to `CATS` in `public/catalog.js` and a colour in `s
 
 ## Roadmap
 
-Per-moment visibility (hide some from family) · yearly highlight reels · reminders for upcoming events · ICSE/ISC and other systems · S3 storage for media · multi-family hosting.
+Per-moment visibility (hide some from family) · yearly highlight reels · reminders for upcoming events · ICSE/ISC and other systems · sharing linked photos with relatives who do not have the storage.
 
 See [docs/WHY.md](docs/WHY.md) for the deeper reasoning, honest weaknesses, and how we'll test whether it's worth keeping.
 

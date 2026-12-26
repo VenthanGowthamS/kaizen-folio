@@ -186,7 +186,7 @@ test('private backup saves the database and photos, then only sends new photos n
   const r1 = await V.backupPrivate({ drive: d, store, item: store.list()[0], fetchImpl: eng.fetchImpl });
   assert.equal(r1.sent, 2);
   const names = fake.files.filter((f) => f.mime === 'file').map((f) => f.name).sort();
-  assert.deepEqual(names, ['README.txt', 'kaizen-folio.json', 'kaizen-private.db', 'manifest.json', 'media-a.png', 'media-b.png', 'portfolio.html']);
+  assert.deepEqual(names, ['README.txt', 'kaizen-backup.json', 'kaizen-folio.json', 'kaizen-private.db', 'manifest.json', 'media-a.png', 'media-b.png', 'portfolio.html']);
   eng.state.photos['c.png'] = Buffer.from([9, 9, 9, 9]);
   const r2 = await V.backupPrivate({ drive: d, store, item: store.list()[0], fetchImpl: eng.fetchImpl });
   assert.equal(r2.sent, 1, 'a.png and b.png are unchanged and skipped');
@@ -221,4 +221,41 @@ test('restore refuses a missing or damaged backup before touching anything', asy
   await assert.rejects(V.restorePrivate({ drive: d, folderId, fetchImpl: eng.fetchImpl }), { code: 'corrupt' });
   assert.equal(eng.state.resets, 0, 'nothing was wiped');
   assert.equal(eng.state.db.toString(), 'keep-me');
+});
+
+test('a fresh install, or another phone, cannot silently overwrite a saved portfolio', async () => {
+  const fake = fakeDrive();
+  const d = drive(fake);
+  const device = () => { const store = V.makeStore(memoryStorage()); store.add({ kind: 'gdrive', label: 'Home' }); return { store, get item() { return store.list()[0]; } }; };
+  const phone = device();
+  const old = fakeEngine({ db: Buffer.from('SQLite format 3\0ten years of photos') });
+  const save = (dev, eng, extra) => V.backupPrivate({ drive: d, store: dev.store, item: dev.item, fetchImpl: eng.fetchImpl, ...extra });
+  await save(phone, old);
+  await save(phone, old); // the device that wrote it may keep saving
+
+  const saved = () => fake.files.find((f) => f.name === V.PRIVATE_DB).id;
+  const before = await (await d.download(saved())).text();
+  const reinstalled = device();
+  const empty = fakeEngine({ db: Buffer.from('SQLite format 3\0empty') });
+  await assert.rejects(save(reinstalled, empty), { code: 'newer' });
+  assert.equal(await (await d.download(saved())).text(), before, 'the good backup is untouched');
+
+  // Restoring makes this device the current one; the first phone is then the one that has to catch up.
+  const r = await V.restorePrivate({ drive: d, folderId: phone.item.folderId, fetchImpl: empty.fetchImpl });
+  reinstalled.store.update(reinstalled.item.id, { stamp: r.stamp, folderId: phone.item.folderId });
+  await save(reinstalled, empty);
+  await assert.rejects(save(phone, old), { code: 'newer' });
+  await save(phone, old, { replace: true }); // only when the person says so
+});
+
+test('restore leaves out photos that were deleted or now live in the family’s own storage', async () => {
+  const fake = fakeDrive();
+  const d = drive(fake);
+  const store = V.makeStore(memoryStorage());
+  store.add({ kind: 'gdrive', label: 'Home' });
+  const src = fakeEngine({ photos: { 'keep.png': Buffer.from([1]), 'moved.png': Buffer.from([2]) } });
+  const { folderId } = await V.backupPrivate({ drive: d, store, item: store.list()[0], fetchImpl: src.fetchImpl });
+  const fresh = fakeEngine();
+  await V.restorePrivate({ drive: d, folderId, fetchImpl: async (u, o) => (String(u).endsWith('/__engine/wanted') ? new Response(JSON.stringify({ files: ['keep.png'] })) : fresh.fetchImpl(u, o)) });
+  assert.deepEqual(Object.keys(fresh.state.photos), ['keep.png']);
 });

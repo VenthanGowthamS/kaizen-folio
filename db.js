@@ -176,6 +176,7 @@ function openDb(dataDir) {
   ensureColumn(db, 'entries', 'next_done', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'entries', 'kid_words', 'TEXT');
   ensureColumn(db, 'entries', 'kid_feeling', 'TEXT');
+  ensureColumn(db, 'media', 'ref', 'TEXT'); // where the file is, when it stays in the family's own storage (then file = '')
   ensureColumn(db, 'children', 'psle_year', 'INTEGER'); // optional; otherwise estimated from date of birth
   ensureColumn(db, 'children', 'curriculum', "TEXT NOT NULL DEFAULT 'moe'"); // moe | cbse | ib | cambridge — which pathway the Goals tab shows
   ensureColumn(db, 'children', 'buddy_id', 'INTEGER'); // the Buddy picture this child chose; NULL = Ankur the sprout
