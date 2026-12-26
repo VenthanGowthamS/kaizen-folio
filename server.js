@@ -6,7 +6,7 @@ const express = require('express');
 const multer = require('multer');
 const bcrypt = require('bcryptjs');
 const { openDb, seedLadder, tx } = require('./db');
-const { addSampleContent, removeSampleContent, refreshSamples } = require('./demo-content');
+const { addSampleContent, removeSampleContent, refreshSamples, restoreSampleFile } = require('./demo-content');
 const { streamExport, lightBundle } = require('./export');
 const { createStorage } = require('./storage');
 const CSP = require('./csp');
@@ -234,9 +234,32 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
   const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10);
 
   // Any successful change schedules a database snapshot to storage (no-op unless Supabase is configured).
+  // While a new version is taking over, changes are refused for a few seconds; the app waits and sends them again (see api() in app.js).
+  let writing = 0;
   app.use((req, res, next) => {
-    if (!/^(GET|HEAD|OPTIONS)$/.test(req.method)) res.on('finish', () => { if (res.statusCode < 400) storage.scheduleSnapshot(db); });
+    if (/^(GET|HEAD|OPTIONS)$/.test(req.method) || req.path === '/api/handover') return next();
+    if (storage.holding?.()) {
+      res.setHeader('Retry-After', '3');
+      return res.status(503).json({ error: 'A new version is starting. Please try again in a few seconds.' });
+    }
+    writing++;
+    let open = true;
+    const done = () => { if (open) { open = false; writing--; } };
+    res.on('finish', () => { if (res.statusCode < 400) storage.scheduleSnapshot(db); done(); });
+    res.on('close', done);
     next();
+  });
+  // Resolves when every change that has already started is finished (or after a while, so one stuck upload cannot block a deployment).
+  const writesDone = async (ms = 8000) => { for (const end = Date.now() + ms; writing > 0 && Date.now() < end;) await new Promise((r) => setTimeout(r, 50)); };
+  // The new version calls this before it reads the database: finish what is under way, save it, and accept no more changes here.
+  app.post('/api/handover', async (req, res) => {
+    if (!storage.mayHandOver?.(req.headers)) throw new HttpError(404, 'Not found');
+    storage.hold();
+    try {
+      await writesDone();
+      await storage.saveNow(db);
+    } catch (err) { storage.release(); throw err; }
+    res.json({ ok: true });
   });
 
   // ---- security headers: this is a private app, keep it out of search engines and frames
@@ -462,8 +485,13 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     catch (err) { console.error(err.message); discard(files); return next(new HttpError(502, 'Could not save the file. Please try again.')); }
     next();
   };
-  const sendStored = (res, next, file) =>
-    storage.ensureLocal(file)
+  // Sample pictures ship with the app and are not copied to storage, so after a deployment they are put back from the app itself.
+  const ensureFile = async (file, sample) => {
+    await storage.ensureLocal(file);
+    if (sample && !fs.existsSync(path.join(uploadDir, file))) restoreSampleFile(uploadDir, file, sample);
+  };
+  const sendStored = (res, next, file, sample) =>
+    ensureFile(file, sample)
       .then(() => res.sendFile(path.join(uploadDir, file), (err) => { if (err) next(err.status ? new HttpError(err.status, 'File missing') : err); }))
       .catch(next);
   function saveMedia(entryId, files) {
@@ -609,15 +637,13 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
   app.get('/media/:id', requireAuth, (req, res, next) => {
     const m = db.prepare('SELECT * FROM media WHERE id = ?').get(Number(req.params.id));
     if (!m) return next(new HttpError(404, 'File not found'));
-    if (req.user.role === 'child') {
-      const owner = db.prepare('SELECT child_id FROM entries WHERE id = ?').get(m.entry_id);
-      if (!owner || owner.child_id !== req.user.child_id) return next(new HttpError(403, 'Not your file'));
-    }
+    const owner = db.prepare('SELECT child_id, is_sample FROM entries WHERE id = ?').get(m.entry_id);
+    if (req.user.role === 'child' && (!owner || owner.child_id !== req.user.child_id)) return next(new HttpError(403, 'Not your file'));
     if (!m.file) return next(new HttpError(409, 'This file is kept in your own storage'));
     res.setHeader('Content-Type', m.mime);
     res.setHeader('Cache-Control', 'private, max-age=86400');
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(m.original || 'file')}`);
-    sendStored(res, next, m.file);
+    sendStored(res, next, m.file, owner && owner.is_sample ? m.original : null);
   });
 
   // ---- parent-only resources: activities, events, exam ladder
@@ -738,7 +764,8 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
   // ---- "Download everything": a ZIP the family owns (JSON + original files + an offline index.html)
   app.get('/api/export', requireParent, async (req, res, next) => {
     try {
-      await storage.ensureLocalAll(db.prepare("SELECT file FROM media WHERE file != '' UNION SELECT file FROM buddies").all().map((r) => r.file));
+      const rows = db.prepare("SELECT m.file, CASE WHEN e.is_sample = 1 THEN m.original END AS sample FROM media m JOIN entries e ON e.id = m.entry_id WHERE m.file != '' UNION SELECT file, NULL FROM buddies").all();
+      for (const r of rows) await ensureFile(r.file, r.sample);
       await streamExport(res, db, uploadDir, catalog);
     }
     catch (err) { if (res.headersSent) res.destroy(err); else next(err); }
@@ -795,6 +822,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
 
   app.locals.db = db;
   app.locals.storage = storage;
+  app.locals.writesDone = writesDone;
   return app;
 }
 
@@ -804,13 +832,23 @@ if (require.main === module) {
   (async () => {
     const dataDir = process.env.ANKUR_DATA_DIR || path.join(__dirname, 'data');
     const storage = createStorage({ dataDir });
+    // Render keeps the old version running while this one starts: let it save and stop taking changes before we read the database.
+    await storage.takeOver(process.env.RENDER_EXTERNAL_URL || process.env.APP_URL);
     await storage.restoreDb(); // before the database is opened; throws (and stops the boot) rather than start empty over real data
     const port = Number(process.env.PORT) || 3000;
     const app = createApp({ dataDir, cookieSecure: process.env.COOKIE_SECURE === '1', storage });
-    const server = app.listen(port, () => console.log(`Kaizen Folio is growing on http://localhost:${port}`));
-    const shutdown = () => {
+    const server = app.listen(port, (err) => {
+      if (err) { console.error(`Cannot listen on port ${port}:`, err.message); process.exit(1); } // never run half-started next to a working copy
+      console.log(`Kaizen Folio is growing on http://localhost:${port}`);
+      storage.announce();
+    });
+    let stopping = false;
+    const shutdown = async () => {
+      if (stopping) return;
+      stopping = true;
       server.close();
-      storage.flush(app.locals.db).catch((err) => console.error(err.message)).finally(() => process.exit(0));
+      try { await app.locals.writesDone(); await storage.flush(app.locals.db); } catch (err) { console.error('Could not save before stopping:', err.message); }
+      process.exit(0);
     };
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);

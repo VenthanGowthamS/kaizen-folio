@@ -67,7 +67,14 @@ async function api(method, url, body) {
   if (body instanceof FormData) opts.body = body;
   else if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
   let res;
-  try { res = await fetch(url, opts); } catch { throw new Error('You appear to be offline'); }
+  for (let tries = 0; ; tries++) {
+    try { res = await fetch(url, opts); } catch { throw new Error('You appear to be offline'); }
+    // While a new version takes over, the server holds changes for a few seconds so that none is lost: wait, then send it again.
+    const wait = res.status === 503 ? Number(res.headers.get('Retry-After')) : 0;
+    if (!wait || tries >= 20) break;
+    if (tries === 0) toast('Updating Kaizen Folio. Saving in a moment…');
+    await new Promise((ok) => setTimeout(ok, Math.min(wait, 10) * 1000));
+  }
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
   if (res.status === 401 && state.user) { state.user = null; boot(); throw new Error('Please sign in again'); }
@@ -834,7 +841,7 @@ function bookPages(c, entries, ladder, activities, opts, goals = []) {
 
   // Pathway goals, stage by stage
   if (goals.length) {
-    pages.push(h('section', { class: 'b-sec' }, h('h2', null, '🎯 Pathway goals'),
+    pages.push(h('section', { class: 'b-sec b-keep' }, h('h2', null, '🎯 Pathway goals'),
       allStagesFor(c).filter((s) => goals.some((g) => g.stage === s.key)).map((s) => h('div', { class: 'b-card b-goals' },
         h('strong', null, `${s.emoji} ${s.title}`),
         goals.filter((g) => g.stage === s.key).map((g) => h('div', null,
@@ -845,7 +852,8 @@ function bookPages(c, entries, ladder, activities, opts, goals = []) {
   for (const [g, ge, gl] of GROUPS) {
     const ks = Object.keys(CATS).filter((k) => CATS[k][2] === g && areas.has(k));
     if (!ks.length) continue;
-    pages.push(h('section', { class: 'b-sec b-group' }, h('h2', null, `${ge} ${gl}`),
+    const long = entries.filter((e) => groupOf(e.category) === g).length >= 6;
+    pages.push(h('section', { class: `b-sec b-group${long ? ' b-own-page' : ''}` }, h('h2', null, `${ge} ${gl}`),
       ks.map((k) => h('div', { class: 'b-area', 'data-cat': k }, h('h3', null, `${CATS[k][0]} ${CATS[k][1]}`),
         entries.filter((e) => e.category === k).map((e) => {
           const imgs = opts.photos ? e.media.filter((m) => m.mime.startsWith('image/')).slice(0, 3) : [];

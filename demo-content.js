@@ -171,4 +171,13 @@ function refreshSamples(db, uploadsDir, tx) {
   return { files, refreshed: kids.length };
 }
 
-module.exports = { addSampleContent, removeSampleContent, refreshSamples, SAMPLE_VERSION };
+// Puts one sample picture back on a disk that was wiped (every deployment on a free host does that).
+function restoreSampleFile(uploadsDir, file, original) {
+  const src = find(path.basename(String(original || '')));
+  if (!src) return false;
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  fs.copyFileSync(src, path.join(uploadsDir, file));
+  return true;
+}
+
+module.exports = { addSampleContent, removeSampleContent, refreshSamples, restoreSampleFile, SAMPLE_VERSION };
