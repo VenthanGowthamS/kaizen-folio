@@ -9,6 +9,7 @@ const { openDb, seedLadder, tx } = require('./db');
 const { addSampleContent, removeSampleContent, refreshSamples } = require('./demo-content');
 const { streamExport, lightBundle } = require('./export');
 const { createStorage } = require('./storage');
+const CSP = require('./csp');
 
 const catalog = require('./public/catalog');
 
@@ -177,6 +178,29 @@ function parseFields(spec, body, partial = false) {
   return out;
 }
 
+// Files that stay in the family's own storage: we keep only WHERE each one is (which storage, which file), never the bytes
+// and never a key. `store` names the storage ("s3.eu-west-1.amazonaws.com/our-bucket"), so connecting the same storage on a
+// new device is enough to find every file again.
+const LINK_KINDS = ['gdrive', 's3', 'azure', 'folder'];
+function parseRef(ref) {
+  const { kind, store, id } = ref && typeof ref === 'object' ? ref : {};
+  const text = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
+  if (!LINK_KINDS.includes(kind) || !text(store, 300) || !text(id, 1100)) throw new HttpError(400, 'That file link is not valid');
+  if (/[?#]|\/\//.test(store)) throw new HttpError(400, 'A storage name must not contain a link or key');
+  return JSON.stringify({ kind, store, id });
+}
+function parseLinks(raw) {
+  if (raw === undefined || raw === null || raw === '') return [];
+  let list = raw;
+  if (typeof raw === 'string') { try { list = JSON.parse(raw); } catch { throw new HttpError(400, 'links is invalid'); } }
+  if (!Array.isArray(list)) throw new HttpError(400, 'links is invalid');
+  if (list.length > 100) throw new HttpError(400, 'Link up to 100 files at a time');
+  return list.map((l) => {
+    if (!l || !MIME_EXT[l.mime]) throw new HttpError(400, `Unsupported file type: ${l && l.mime}`);
+    return { filename: '', originalname: String(l.original || ''), mimetype: l.mime, size: Math.max(0, Math.floor(Number(l.size)) || 0), ref: parseRef(l.ref) };
+  });
+}
+
 function getCookie(req, name) {
   const header = req.headers.cookie;
   if (!header) return null;
@@ -221,14 +245,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader(
-      'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; " +
-        "style-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://accounts.google.com/gsi/client; " +
-        // Google Drive: the browser talks to Google directly with the family's own sign-in; our server never sees that token.
-        "connect-src 'self' https://www.googleapis.com https://accounts.google.com https://*.amazonaws.com https://*.r2.cloudflarestorage.com https://*.backblazeb2.com https://*.wasabisys.com https://*.blob.core.windows.net; " +
-        "frame-src https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-    );
+    res.setHeader('Content-Security-Policy', CSP);
     next();
   });
   // Public health check, called by .github/workflows/supabase-keepalive.yml. Says only whether storage works; details go to the log.
@@ -436,7 +453,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     fileFilter: (req, file, cb) =>
       MIME_EXT[file.mimetype] ? cb(null, true) : cb(new HttpError(400, `Unsupported file type: ${file.mimetype}`)),
   });
-  const removeFile = (name) => { fs.rm(path.join(uploadDir, name), { force: true }, () => {}); storage.remove(name); };
+  const removeFile = (name) => { if (!name) return; /* linked: the original belongs to the family */ fs.rm(path.join(uploadDir, name), { force: true }, () => {}); storage.remove(name); };
   const discard = (files) => (files || []).forEach((f) => removeFile(f.filename));
   // Copy fresh uploads to storage before answering, so "saved" means saved even if the host's disk is wiped next.
   const mirror = async (req, res, next) => {
@@ -450,20 +467,20 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
       .then(() => res.sendFile(path.join(uploadDir, file), (err) => { if (err) next(err.status ? new HttpError(err.status, 'File missing') : err); }))
       .catch(next);
   function saveMedia(entryId, files) {
-    const ins = db.prepare('INSERT INTO media (entry_id, file, original, mime, size) VALUES (?, ?, ?, ?, ?)');
+    const ins = db.prepare('INSERT INTO media (entry_id, file, original, mime, size, ref) VALUES (?, ?, ?, ?, ?, ?)');
     for (const f of files || []) {
-      ins.run(entryId, f.filename, String(f.originalname || '').slice(0, 200), f.mimetype, f.size);
+      ins.run(entryId, f.filename, String(f.originalname || '').slice(0, 200), f.mimetype, f.size, f.ref || null);
     }
   }
   const mediaFor = (entryIds) => {
     if (!entryIds.length) return new Map();
     const rows = db.prepare(
-      `SELECT id, entry_id, original, mime, size FROM media WHERE entry_id IN (${entryIds.map(() => '?').join(',')}) ORDER BY id`
+      `SELECT id, entry_id, original, mime, size, ref FROM media WHERE entry_id IN (${entryIds.map(() => '?').join(',')}) ORDER BY id`
     ).all(...entryIds);
     const map = new Map();
     for (const r of rows) {
       if (!map.has(r.entry_id)) map.set(r.entry_id, []);
-      map.get(r.entry_id).push({ id: r.id, original: r.original, mime: r.mime, size: r.size });
+      map.get(r.entry_id).push({ id: r.id, original: r.original, mime: r.mime, size: r.size, ref: r.ref ? JSON.parse(r.ref) : null });
     }
     return map;
   };
@@ -504,12 +521,13 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
   app.post('/api/children/:cid/entries', requireParent, childParam, upload.array('files', 8), mirror, (req, res) => {
     try {
       const v = parseFields(ENTRY_FIELDS, req.body);
+      const links = parseLinks(req.body.links);
       const id = tx(db, () => {
         // Columns come from ENTRY_FIELDS (validated above), so a new field can't be silently dropped here.
         const cols = ['child_id', 'created_by', ...Object.keys(v)];
         const r = db.prepare(`INSERT INTO entries (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
           .run(req.child.id, req.user.id, ...Object.values(v));
-        saveMedia(Number(r.lastInsertRowid), req.files);
+        saveMedia(Number(r.lastInsertRowid), [...(req.files || []), ...links]);
         return Number(r.lastInsertRowid);
       });
       res.status(201).json(entryWithMedia(id));
@@ -560,7 +578,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
   });
 
   app.post('/api/entries/:id/media', requireParent, entryParam, upload.array('files', 8), mirror, (req, res) => {
-    try { saveMedia(req.entry.id, req.files); } catch (err) { discard(req.files); throw err; }
+    try { const all = [...(req.files || []), ...parseLinks(req.body && req.body.links)]; tx(db, () => saveMedia(req.entry.id, all)); } catch (err) { discard(req.files); throw err; }
     res.status(201).json(entryWithMedia(req.entry.id));
   });
   app.delete('/api/entries/:id', requireParent, entryParam, (req, res) => {
@@ -577,6 +595,16 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     res.json({ ok: true });
   });
 
+  // "This file now lives in my own storage": keep the link, drop our copy. The browser calls this only after it has
+  // uploaded the file and checked that the copy is really there.
+  app.post('/api/media/:id/link', requireParent, (req, res) => {
+    const m = db.prepare('SELECT * FROM media WHERE id = ?').get(Number(req.params.id));
+    if (!m) throw new HttpError(404, 'File not found');
+    db.prepare("UPDATE media SET ref = ?, file = '' WHERE id = ?").run(parseRef(req.body.ref), m.id);
+    removeFile(m.file);
+    res.json(entryWithMedia(m.entry_id));
+  });
+
   // Media is only ever served to signed-in users — never from a public static path.
   app.get('/media/:id', requireAuth, (req, res, next) => {
     const m = db.prepare('SELECT * FROM media WHERE id = ?').get(Number(req.params.id));
@@ -585,6 +613,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
       const owner = db.prepare('SELECT child_id FROM entries WHERE id = ?').get(m.entry_id);
       if (!owner || owner.child_id !== req.user.child_id) return next(new HttpError(403, 'Not your file'));
     }
+    if (!m.file) return next(new HttpError(409, 'This file is kept in your own storage'));
     res.setHeader('Content-Type', m.mime);
     res.setHeader('Cache-Control', 'private, max-age=86400');
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(m.original || 'file')}`);
@@ -620,7 +649,7 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
     const cid = req.child.id;
     const withThumb = (e) => {
       if (!e) return null;
-      const m = db.prepare("SELECT id FROM media WHERE entry_id = ? AND mime LIKE 'image/%' ORDER BY id LIMIT 1").get(e.id);
+      const m = db.prepare("SELECT id FROM media WHERE entry_id = ? AND mime LIKE 'image/%' AND file != '' ORDER BY id LIMIT 1").get(e.id);
       return { id: e.id, title: e.title, category: e.category, date: e.date, imageId: m ? m.id : null };
     };
     const counts = {};
@@ -709,14 +738,18 @@ function createApp({ dataDir, cookieSecure = false, storage } = {}) {
   // ---- "Download everything": a ZIP the family owns (JSON + original files + an offline index.html)
   app.get('/api/export', requireParent, async (req, res, next) => {
     try {
-      await storage.ensureLocalAll(db.prepare('SELECT file FROM media UNION SELECT file FROM buddies').all().map((r) => r.file));
+      await storage.ensureLocalAll(db.prepare("SELECT file FROM media WHERE file != '' UNION SELECT file FROM buddies").all().map((r) => r.file));
       await streamExport(res, db, uploadDir, catalog);
     }
     catch (err) { if (res.headersSent) res.destroy(err); else next(err); }
   });
 
   // ---- "Your own storage": settings for saving a copy to the family's own Google Drive (the browser does the uploading)
-  app.get('/api/vault-config', (req, res) => res.json({ googleClientId: process.env.GOOGLE_CLIENT_ID || '' }));
+  app.get('/api/vault-config', (req, res) => res.json({
+    googleClientId: process.env.GOOGLE_CLIENT_ID || '',
+    googleApiKey: process.env.GOOGLE_API_KEY || '', // public browser key, only for Google's file picker
+    googleAppId: process.env.GOOGLE_APP_ID || '', // the Google Cloud project number
+  }));
   app.get('/api/export/light', requireParent, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ files: lightBundle(db, catalog) });

@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { createApp } = require('../server');
 
-let server, base, dataDir;
+let server, base, dataDir, mainApp;
 let parentCookie = '', familyCookie = '';
 
 async function call(method, url, { body, cookie, form } = {}) {
@@ -34,12 +34,13 @@ before(async () => {
     ({ server } = await require('./engine-server').startEngineServer());
     await new Promise((r) => { server.listen(0, r); });
   } else {
-    const app = createApp({ dataDir });
+    const app = mainApp = createApp({ dataDir });
     await new Promise((r) => { server = app.listen(0, r); });
   }
   base = `http://127.0.0.1:${server.address().port}`;
 });
-after(() => { server.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+// Windows refuses to delete a database that is still open, so every test closes its own first.
+after(() => { server.close(); mainApp?.locals.db.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
 
 test('fresh install needs setup and blocks everything else', async () => {
   const me = await call('GET', '/api/me');
@@ -200,10 +201,10 @@ test('kid accounts: own profile only, read-only, Buddy facts, no parent areas', 
 test('demo seed loads a usable family and refuses to overwrite real data', async () => {
   const { seedDemo, CREDENTIALS } = require('../scripts/seed-demo');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ankur-seed-'));
-  let srv;
+  let srv, app;
   try {
     seedDemo(dir);
-    const app = createApp({ dataDir: dir });
+    app = createApp({ dataDir: dir });
     srv = await new Promise((r) => { const s = app.listen(0, () => r(s)); });
     const url = `http://127.0.0.1:${srv.address().port}`;
     const login = async (email, password) => {
@@ -219,14 +220,14 @@ test('demo seed loads a usable family and refuses to overwrite real data', async
     assert.equal(sum.examsPassed, 1);
     assert.equal(sum.upcomingEvents, 6);
     assert.throws(() => seedDemo(dir), /already has accounts/);
-  } finally { srv?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { srv?.close(); app?.locals.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('grown-ups can use a simple username, and sessions renew while in use', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ankur-user-'));
-  let srv;
+  let srv, app;
   try {
-    const app = createApp({ dataDir: dir });
+    app = createApp({ dataDir: dir });
     srv = await new Promise((r) => { const s = app.listen(0, () => r(s)); });
     const url = `http://127.0.0.1:${srv.address().port}`;
     const post = (p, body, cookie) => fetch(url + p, { method: 'POST', headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) });
@@ -246,14 +247,14 @@ test('grown-ups can use a simple username, and sessions renew while in use', asy
     assert.match(visit.headers.get('set-cookie') || '', /Max-Age=7776000/);
     const left = db.prepare('SELECT MAX(expires_at) AS e FROM sessions').get().e - Date.now();
     assert.ok(left > 89 * 864e5, 'session renewed to ~90 days');
-  } finally { srv?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { srv?.close(); app?.locals.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('sample moments load, never touch real ones, and remove cleanly', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ankur-samples-'));
-  let srv;
+  let srv, app;
   try {
-    const app = createApp({ dataDir: dir });
+    app = createApp({ dataDir: dir });
     srv = await new Promise((r) => { const s = app.listen(0, () => r(s)); });
     const url = `http://127.0.0.1:${srv.address().port}`;
     const j = (p, method, body, cookie) => fetch(url + p, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, body: body ? JSON.stringify(body) : undefined });
@@ -279,7 +280,7 @@ test('sample moments load, never touch real ones, and remove cleanly', async () 
     assert.equal((await (await j('/api/children/1/events', 'GET', null, cookie)).json()).length, 0);
     assert.equal((await (await j('/api/children/1/goals', 'GET', null, cookie)).json()).length, 0, 'sample goals removed too');
     assert.equal((await j('/api/children/1/samples', 'POST', null)).status, 401, 'needs sign-in');
-  } finally { srv?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { srv?.close(); app?.locals.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('achievements carry a level and a result; new areas are accepted', async () => {
@@ -606,7 +607,7 @@ test('"your own storage": parents only; the small portfolio has records and a re
   // The Google client id is public by design (it is in every sign-in page), and a new device needs it before anyone can sign in.
   const cfg = await call('GET', '/api/vault-config');
   assert.equal(cfg.status, 200);
-  assert.deepEqual(Object.keys(cfg.json), ['googleClientId'], 'nothing else is exposed');
+  assert.deepEqual(Object.keys(cfg.json), ['googleClientId', 'googleApiKey', 'googleAppId'], 'nothing else is exposed');
   assert.equal(typeof cfg.json.googleClientId, 'string');
   const light = await call('GET', '/api/export/light', { cookie: parentCookie });
   assert.equal(light.status, 200);
@@ -618,10 +619,53 @@ test('"your own storage": parents only; the small portfolio has records and a re
   assert.match(light.json.files['portfolio.html'], /Kaizen Folio/);
   assert.ok(JSON.parse(light.json.files['manifest.json']).moments >= 0);
   const csp = light.res.headers.get('content-security-policy');
-  assert.match(csp, /script-src 'self' 'wasm-unsafe-eval' https:\/\/accounts\.google\.com\/gsi\/client;/);
+  assert.match(csp, /script-src 'self' 'wasm-unsafe-eval' https:\/\/accounts\.google\.com\/gsi\/client https:\/\/apis\.google\.com;/);
   const connect = csp.split('; ').find((d) => d.startsWith('connect-src')).split(' ').slice(1);
   assert.deepEqual(connect, ["'self'", 'https://www.googleapis.com', 'https://accounts.google.com', 'https://*.amazonaws.com', 'https://*.r2.cloudflarestorage.com',
     'https://*.backblazeb2.com', 'https://*.wasabisys.com', 'https://*.blob.core.windows.net'], 'the page may talk to Google, the known S3-compatible hosts and Azure Blob, and nothing else');
   assert.doesNotMatch(csp, /unsafe-inline|(?<!wasm-)unsafe-eval/);
   assert.ok(!csp.split(/[ ;]/).some((t) => t === '*' || t === 'https:' || t === 'http:'), 'no bare wildcard sources');
+});
+
+test('files kept in the family’s own storage: only the link is stored, and the original is never touched', async () => {
+  const kid = (await call('GET', '/api/children', { cookie: parentCookie })).json[0].id;
+  const link = { original: 'Sports day.jpg', mime: 'image/jpeg', size: 1234, ref: { kind: 's3', store: 's3.us-east-1.amazonaws.com/fam', id: 'pics/Sports day.jpg' } };
+  const before = await uploadCount();
+  const make = (links, cookie = parentCookie) => call('POST', `/api/children/${kid}/entries`, { cookie, body: { title: 'Linked', category: 'sports', date: '2026-05-01', links } });
+  const made = await make([{ ...link, ref: { ...link.ref, secretAccessKey: 'SECRET' } }]);
+  assert.equal(made.status, 201);
+  const [m] = made.json.media;
+  assert.deepEqual(m.ref, link.ref, 'the link comes back, and nothing extra (such as a key) was kept');
+  assert.equal(await uploadCount(), before, 'no file was stored');
+  assert.equal((await call('GET', `/media/${m.id}`, { cookie: parentCookie })).status, 409);
+
+  assert.equal((await make([link], familyCookie)).status, 403);
+  for (const bad of [{ ...link, mime: 'text/html' }, { ...link, ref: { ...link.ref, kind: 'ftp' } }, { ...link, ref: { ...link.ref, id: '' } }, { ...link, ref: { ...link.ref, store: 'acct.blob.core.windows.net/x?sig=abc' } }, null]) {
+    assert.equal((await make([bad])).status, 400);
+  }
+  assert.equal((await make('not json')).status, 400);
+  assert.equal((await make(Array(101).fill(link))).status, 400);
+
+  // moving a stored file out: our copy goes, the link stays
+  const fd = new FormData(); fd.append('files', new File([new Uint8Array(50)], 'b.png', { type: 'image/png' })); fd.set('links', JSON.stringify([link]));
+  const both = await call('POST', `/api/entries/${made.json.id}/media`, { cookie: parentCookie, form: fd });
+  assert.equal(both.status, 201);
+  assert.equal(both.json.media.length, 3);
+  const stored = both.json.media.find((x) => !x.ref);
+  assert.equal(await uploadCount(), before + 1);
+  const ref = { ...link.ref, id: 'kaizen-folio/b.png' };
+  assert.equal((await call('POST', `/api/media/${stored.id}/link`, { cookie: familyCookie, body: { ref } })).status, 403);
+  assert.equal((await call('POST', `/api/media/${stored.id}/link`, { cookie: parentCookie, body: { ref: {} } })).status, 400);
+  assert.equal(await uploadCount(), before + 1, 'a bad link never costs a file');
+  assert.equal((await call('POST', `/api/media/${stored.id}/link`, { cookie: parentCookie, body: { ref } })).status, 200);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await uploadCount(), before);
+
+  // the saved copy says where each file is, so the portfolio can be put together again
+  const light = (await call('GET', '/api/export/light', { cookie: parentCookie })).json.files;
+  const e = JSON.parse(light['kaizen-folio.json']).children.flatMap((c) => c.entries).find((x) => x.id === made.json.id);
+  assert.deepEqual(e.media[0].stored_in, link.ref);
+  assert.match(light['portfolio.html'], /Kept in your own storage/);
+  assert.equal((await call('GET', '/api/export', { cookie: parentCookie })).status, 200, 'the ZIP still builds');
+  assert.equal((await call('DELETE', `/api/entries/${made.json.id}`, { cookie: parentCookie })).status, 200);
 });

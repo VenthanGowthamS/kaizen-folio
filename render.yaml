@@ -24,5 +24,9 @@ services:
         sync: false
       - key: GOOGLE_CLIENT_ID   # public OAuth client ID for "Save to my Google Drive" (not a secret)
         sync: false
+      - key: GOOGLE_API_KEY     # public browser key, only for Google's file picker
+        sync: false
+      - key: GOOGLE_APP_ID      # Google Cloud project number, also for the picker
+        sync: false
       - key: SUPABASE_BUCKET
         value: kaizen-folio

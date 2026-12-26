@@ -2,6 +2,10 @@
      ensureFolder() -> folder id        upsert(folderId, name, blob)
      list(folderId) -> [{id,name,size}] download(id) -> Blob
    so vault.js (save, back up, restore) does not care where the bytes go.
+   Each one can also be used as a SOURCE of photos that stay where they are:
+     browse(path, cursor) -> {folders:[{id,name}], files:[{id,name,size,modified}], next}
+     put(name, blob) -> {id}   get(id) -> Blob   url(id) -> a short-lived direct link, or null   remove(id)
+   The id from browse/put is what the app remembers; sourceKey() names the storage, so reconnecting it finds the files again.
    - makeS3:     any S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, Wasabi), requests signed here in the browser
    - makeAzure:  an Azure Blob container, using a shared-access (SAS) link the owner creates and can revoke
    - makeFolder: a folder or external drive on the computer (File System Access API: desktop Chrome/Edge only)
@@ -58,6 +62,9 @@
     return { signature, authorization: `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}` };
   }
 
+  // The last part of a path: "a/b/c.jpg" -> "c.jpg", "a/b/" -> "b"
+  const leaf = (p) => String(p).replace(/\/$/, '').split('/').pop();
+
   /* ---------- S3-compatible bucket ---------- */
   function makeS3({ endpoint, region, bucket, accessKeyId, secretAccessKey, fetchImpl = (...a) => root.fetch(...a), now = () => new Date() }) {
     let base;
@@ -99,6 +106,33 @@
       async upsert(folder, name, blob) { await request('PUT', `${folder || PREFIX}${name}`, { body: blob }); return { id: `${folder || PREFIX}${name}` }; },
       list,
       async download(id) { return (await request('GET', id)).blob(); },
+      async browse(path = '', cursor = '') {
+        const query = { 'list-type': '2', prefix: path, delimiter: '/', 'max-keys': '500' };
+        if (cursor) query['continuation-token'] = cursor;
+        const xml = await (await request('GET', '', { query })).text();
+        return {
+          folders: [...xml.matchAll(/<CommonPrefixes>([\s\S]*?)<\/CommonPrefixes>/g)].map((m) => tag(m[1], 'Prefix')).map((id) => ({ id, name: leaf(id) })),
+          files: [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
+            .map((m) => ({ id: tag(m[1], 'Key'), name: leaf(tag(m[1], 'Key')), size: Number(tag(m[1], 'Size')), modified: tag(m[1], 'LastModified') }))
+            .filter((f) => !f.id.endsWith('/')),
+          next: /<IsTruncated>true<\/IsTruncated>/.test(xml) ? tag(xml, 'NextContinuationToken') : '',
+        };
+      },
+      async put(name, blob) { return this.upsert(PREFIX, name, blob); },
+      async get(id) { return this.download(id); },
+      // A signed link that works for one hour, so pictures and video load straight from the bucket (and video can seek).
+      async url(id, seconds = 3600) {
+        const path = `/${uriEnc(bucket)}/${id.split('/').map(uriEnc).join('/')}`;
+        const amzDate = now().toISOString().replace(/[:-]|\.\d{3}/g, '');
+        const q = {
+          'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': `${accessKeyId}/${amzDate.slice(0, 8)}/${region}/s3/aws4_request`,
+          'X-Amz-Date': amzDate, 'X-Amz-Expires': String(seconds), 'X-Amz-SignedHeaders': 'host',
+        };
+        const query = Object.keys(q).sort().map((k) => `${uriEnc(k)}=${uriEnc(q[k])}`).join('&');
+        const { signature } = await signV4({ method: 'GET', path, query, payloadHash: 'UNSIGNED-PAYLOAD', region, accessKeyId, secretAccessKey, amzDate, headers: { host: base.host } });
+        return `${base.origin}${path}?${query}&X-Amz-Signature=${signature}`;
+      },
+      async remove(id) { await request('DELETE', id); },
     };
   }
 
@@ -133,6 +167,20 @@
         return out;
       },
       async download(id) { return (await send(fetchImpl, blobUrl(id), {}, 'The container')).blob(); },
+      async browse(path = '', cursor = '') {
+        const url = `${container}?restype=container&comp=list&maxresults=500&delimiter=%2F&prefix=${uriEnc(path)}${cursor ? `&marker=${uriEnc(cursor)}` : ''}&${sas}`;
+        const xml = await (await send(fetchImpl, url, {}, 'The container')).text();
+        return {
+          folders: [...xml.matchAll(/<BlobPrefix>([\s\S]*?)<\/BlobPrefix>/g)].map((m) => tag(m[1], 'Name')).map((id) => ({ id, name: leaf(id) })),
+          files: [...xml.matchAll(/<Blob>([\s\S]*?)<\/Blob>/g)]
+            .map((m) => ({ id: tag(m[1], 'Name'), name: leaf(tag(m[1], 'Name')), size: Number(tag(m[1], 'Content-Length')), modified: tag(m[1], 'Last-Modified') })),
+          next: tag(xml, 'NextMarker'),
+        };
+      },
+      async put(name, blob) { return this.upsert(PREFIX, name, blob); },
+      async get(id) { return this.download(id); },
+      async url(id) { return blobUrl(id); },
+      async remove(id) { await send(fetchImpl, blobUrl(id), { method: 'DELETE' }, 'The container'); },
     };
   }
 
@@ -140,13 +188,23 @@
   const supportsFolders = () => typeof root.showDirectoryPicker === 'function';
   function makeFolder({ handle, interactive = true, folderName = 'Kaizen Folio' }) {
     let dir = null;
-    async function opened() {
-      if (dir) return dir;
+    async function allowed() {
       let perm = await handle.queryPermission({ mode: 'readwrite' });
       if (perm !== 'granted' && interactive) perm = await handle.requestPermission({ mode: 'readwrite' });
       if (perm !== 'granted') throw new VaultError('Allow this website to use the folder again.', 'auth');
+    }
+    async function opened() {
+      if (dir) return dir;
+      await allowed();
       dir = await handle.getDirectoryHandle(folderName, { create: true });
       return dir;
+    }
+    // Ids are paths inside the chosen folder, e.g. "2024/Sports day/IMG_1.jpg".
+    async function walkTo(path) {
+      await allowed();
+      let d = handle;
+      try { for (const part of path.split('/').filter(Boolean)) d = await d.getDirectoryHandle(part); } catch { throw new VaultError('That folder was moved or renamed.', 'missing'); }
+      return d;
     }
     return {
       async ensureFolder() { await opened(); return folderName; },
@@ -164,6 +222,27 @@
         return out;
       },
       async download(id) { return (await (await opened()).getFileHandle(id)).getFile(); },
+      async browse(path = '') {
+        const d = await walkTo(path);
+        const folders = [];
+        const files = [];
+        for await (const [name, entry] of d.entries()) {
+          if (name.startsWith('.')) continue;
+          if (entry.kind === 'directory') { folders.push({ id: `${path}${name}/`, name }); continue; }
+          const f = await entry.getFile();
+          files.push({ id: `${path}${name}`, name, size: f.size, modified: new Date(f.lastModified).toISOString() });
+        }
+        const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
+        return { folders: folders.sort(byName), files: files.sort(byName), next: '' };
+      },
+      async put(name, blob) { await this.upsert(null, name, blob); return { id: `${folderName}/${name}` }; },
+      async get(id) {
+        const cut = id.lastIndexOf('/');
+        const d = await walkTo(id.slice(0, cut + 1));
+        try { return await (await d.getFileHandle(id.slice(cut + 1))).getFile(); } catch { throw new VaultError('That file was moved, renamed or deleted.', 'missing'); }
+      },
+      async url() { return null; },
+      async remove(id) { await (await opened()).removeEntry(id); },
     };
   }
 
@@ -177,6 +256,14 @@
     });
     const run = async (mode, fn) => { const db = await open(); return new Promise((res, rej) => { const t = db.transaction('handles', mode); const out = fn(t.objectStore('handles')); t.oncomplete = () => res(out.result); t.onerror = () => rej(t.error); }); };
     return { put: (id, h) => run('readwrite', (s) => s.put(h, id)), get: (id) => run('readonly', (s) => s.get(id)), del: (id) => run('readwrite', (s) => s.delete(id)) };
+  }
+
+  // A stable name for a storage, without any key in it. Saved with every linked file; the same storage always gives the same name.
+  function sourceKey(kind, config, handleName) {
+    if (kind === 'gdrive') return 'google-drive';
+    if (kind === 's3') return `${new URL(config.endpoint).host}/${config.bucket}`;
+    if (kind === 'azure') { const u = new URL(config.sasUrl); return `${u.host}${u.pathname.replace(/\/$/, '')}`; }
+    return handleName || 'folder';
   }
 
   /* ---------- pick the right client for a saved storage ---------- */
@@ -194,7 +281,7 @@
     throw new VaultError('Unknown kind of storage.', 'config');
   }
 
-  const api = { S3_HOSTS, AZURE_HOSTS, KINDS, PREFIX, signV4, makeS3, makeAzure, makeFolder, makeHandleStore, supportsFolders, open };
+  const api = { S3_HOSTS, AZURE_HOSTS, KINDS, PREFIX, signV4, makeS3, makeAzure, makeFolder, makeHandleStore, sourceKey, supportsFolders, open };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Providers = api;
 }(typeof self !== 'undefined' ? self : globalThis));

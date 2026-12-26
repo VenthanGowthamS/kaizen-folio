@@ -4,11 +4,11 @@
 // with SQLite in WebAssembly), so the family's data stays in this browser and never reaches our server.
 importScripts('/engine.js');
 
-const CACHE = 'kaizen-shell-v12';
-const SHELL = ['/', '/style.css', '/theme.js', '/catalog.js', '/worldmap.js', '/vault.js', '/providers.js', '/app.js', '/engine.js', '/icon.svg', '/manifest.webmanifest'];
+const CACHE = 'kaizen-shell-v13';
+const SHELL = ['/', '/style.css', '/theme.js', '/catalog.js', '/worldmap.js', '/vault.js', '/providers.js', '/files.js', '/app.js', '/add.js', '/engine.js', '/sql-wasm.wasm', '/icon.svg', '/manifest.webmanifest'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith('kaizen-shell-') && k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 const stores = () => (stores.s = stores.s || KaizenEngine.idbStores(self.indexedDB));
@@ -16,7 +16,7 @@ let modeCache = null;
 const getMode = async () => (modeCache = modeCache || (await stores().kv.get('mode')) || 'hosted');
 let enginePromise = null;
 const engine = () => (enginePromise = enginePromise || (async () => {
-  const wasm = new Uint8Array(await (await fetch('/sql-wasm.wasm')).arrayBuffer());
+  const wasm = new Uint8Array(await ((await caches.match('/sql-wasm.wasm')) || (await fetch('/sql-wasm.wasm'))).arrayBuffer());
   return KaizenEngine.createEngine({ wasmBinary: wasm, ...stores() });
 })().catch((err) => { enginePromise = null; throw err; }));
 
@@ -60,5 +60,5 @@ self.addEventListener('fetch', (e) => {
     const copy = res.clone();
     if (res.ok) caches.open(CACHE).then((c) => c.put(e.request, copy));
     return res;
-  }).catch(() => caches.match(e.request).then((r) => r || caches.match('/'))));
+  }).catch(() => caches.match(e.request).then((r) => r || (e.request.mode === 'navigate' ? caches.match('/') : Response.error()))));
 });

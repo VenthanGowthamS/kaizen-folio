@@ -3,6 +3,8 @@
 // - the app's static files (public/) are served from Cloudflare's edge: instant, never asleep
 // - /api, /media and /buddy-pic (private data) are forwarded to ORIGIN, the Render service, with redirects rewritten back to www
 // Static files carry the same security headers server.js sets, since they no longer pass through Express.
+import CSP from '../csp.js';
+
 const PRIVATE = /^\/(api|media|buddy-pic)(\/|$)/;
 
 const SECURITY_HEADERS = {
@@ -10,9 +12,7 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
-  'Content-Security-Policy':
-    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; " +
-    "style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'Content-Security-Policy': CSP, // the same policy server.js sends; test/worker.test.js checks it
 };
 
 export default {

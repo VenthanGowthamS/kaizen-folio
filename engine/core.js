@@ -110,6 +110,8 @@ async function createEngine({ wasmBinary, kv, blobs }) {
       await boot();
       return json(200, { ok: true });
     }
+    // The files the database still refers to, so a restore skips photos that were deleted or moved to the family's storage.
+    if (op === 'wanted') return json(200, { files: app.locals.db.prepare("SELECT file FROM media WHERE file != '' UNION SELECT file FROM buddies").all().map((r) => r.file) });
     if (op === 'files' && request.method === 'GET') return json(200, { files: [...state.vfs.index.entries()].map(([name, f]) => ({ name, size: f.size, type: f.type })) });
     const m = /^file\/(.+)$/.exec(op);
     if (m && /^[\w.-]{1,120}$/.test(decodeURIComponent(m[1]))) {
