@@ -99,7 +99,8 @@ Requires **Node 22.13+** (uses the built-in `node:sqlite` — no database server
 ```bash
 npm install
 npm start      # http://localhost:3000
-npm test       # everything; add KF_ENGINE=1 to run the API tests against the in-browser engine
+npm test       # everything, including 11 made-up families, 3 roles and several deployments;
+               # add KF_ENGINE=1 to run the API tests against the in-browser engine
 ```
 
 | Env var | Purpose |
@@ -117,10 +118,11 @@ npm test       # everything; add KF_ENGINE=1 to run the API tests against the in
 `render.yaml` defines a free Render web service that deploys from GitHub. Render's free disk is wiped on every deploy and restart, so `storage.js` keeps the data in a private Supabase Storage bucket:
 
 - every upload is copied to the bucket before the app says "saved", and fetched back on demand if the disk was wiped;
-- the SQLite database is snapshotted ~10 s after any change (and on shutdown), plus one copy per day under `db/daily/`;
+- the SQLite database is snapshotted ~2 s after any change (and on shutdown), plus one copy per day under `db/daily/`; a save that fails is tried again by itself;
+- **deployments lose nothing:** Render keeps the old version running while the new one starts. Before the new one reads the database, it asks the old one (at `RENDER_EXTERNAL_URL`, signed with the storage key) to save everything and stop taking changes. Anyone saving at that moment sees “Saving in a moment…” and the app sends it again to the new version;
 - on boot, if there is no local database, the latest snapshot is restored. If the bucket can't be reached the app refuses to start rather than begin empty and overwrite real data.
 
-Setup: create a Supabase project and a **private** bucket named `kaizen-folio`; in Render set `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` (the service key stays on the server only). Free-tier trade-offs: Render sleeps after ~15 min idle (first visit takes 30–50 s) and Supabase pauses a project after a week with no activity (a GitHub Actions job calls the app's `/api/health` every 3 days, which reads from Supabase, to prevent that; it needs no secrets, but in your own copy set the repository variable `APP_URL` to your app's address). Sample moments' pictures are not mirrored; they are demo content only.
+Setup: create a Supabase project and a **private** bucket named `kaizen-folio`; in Render set `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` (the service key stays on the server only). Free-tier trade-offs: Render sleeps after ~15 min idle (first visit takes 30–50 s) and Supabase pauses a project after a week with no activity (a GitHub Actions job calls the app's `/api/health` every 3 days, which reads from Supabase, to prevent that; it needs no secrets, but in your own copy set the repository variable `APP_URL` to your app's address). Sample moments' pictures are not mirrored; they come with the app and are put back when needed.
 
 **Static files at the edge.** `wrangler.toml` publishes `public/` to Cloudflare so the app opens instantly even when Render is asleep; only `/api`, `/media` and `/buddy-pic` go to Render. After changing anything in `public/`, run `npx wrangler deploy` (log in once with `npx wrangler login`).
 
