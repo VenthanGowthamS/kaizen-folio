@@ -99,7 +99,8 @@ Requires **Node 22.13+** (uses the built-in `node:sqlite` — no database server
 ```bash
 npm install
 npm start      # http://localhost:3000
-npm test       # everything; add KF_ENGINE=1 to run the API tests against the in-browser engine
+npm test       # everything, including 11 made-up families, 3 roles and several deployments;
+               # add KF_ENGINE=1 to run the API tests against the in-browser engine
 ```
 
 | Env var | Purpose |
